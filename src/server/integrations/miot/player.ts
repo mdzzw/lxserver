@@ -3,9 +3,10 @@ import { songKey } from './aiRecommend'
 import { addSongToList, addSongToLoved, isSongLoved, loadPlaylist, removeSongFromList, removeSongFromLoved, type LoadedPlaylist } from './library'
 import { miotLog } from './log'
 import { normalizePlayMode, type MiotStore } from './store'
-import { createStreamUrl, isStreamUrlLooping } from './stream'
+import { createStreamUrl, getStreamFetchStats, isStreamUrlLooping } from './stream'
 import {
   classifyDeviceStop,
+  isPlaybackTakenOver,
   STREAM_CONFIRM_POSITION_SEC,
   STREAM_CONFIRM_SAMPLES,
   STREAM_FAIL_VERIFY_MS,
@@ -39,6 +40,16 @@ const MAX_UNREMOVED_STREAM_FAILURES = 3
 const STREAM_LOOP_POSITION_LIMIT_SEC = 10
 /** 连续多次状态轮询都命中循环才处理，避免把大文件开头的分块拉流误判成循环 */
 const STREAM_LOOP_CONFIRM_POLLS = 2
+/** 播放后首次检查设备是否回拉我方地址的延迟 */
+const TAKEOVER_FIRST_CHECK_MS = 5000
+/** 取流确认的检查间隔 */
+const TAKEOVER_CHECK_INTERVAL_MS = 5000
+/** 常规守护窗口：设备一直不回拉即判为被官方播放抢占 */
+const TAKEOVER_GUARD_WINDOW_MS = 25000
+/** 语音应答显示官方路线正在播放时延长守护窗口，覆盖官方指令晚到的场景 */
+const TAKEOVER_RISK_WINDOW_MS = 45000
+/** 同一首最多重发播放指令夺回的次数 */
+const MAX_TAKEOVER_RECLAIMS = 2
 
 export interface MiotPlayerContext {
   store: MiotStore
@@ -120,6 +131,9 @@ export class MiotPlayer {
   private streamFailureStreak = 0
   private streamFailureUnremoved = 0
   private loopDetectionHits = 0
+  private takeoverAttempts = 0
+  private takeoverTimer: ReturnType<typeof setTimeout> | null = null
+  private takeoverDeadline = 0
   private autoRecommend = false
   private recommendSeed: MiotSong | null = null
   private recommendType = ''
@@ -197,6 +211,7 @@ export class MiotPlayer {
     if (this.statusTimer) clearTimeout(this.statusTimer)
     this.endTimer = null
     this.statusTimer = null
+    this.clearTakeoverGuard()
     this.currentPlayUrl = ''
     this.playReceiptUncertain = false
     this.playRecoveryAttempts = 0
@@ -487,6 +502,8 @@ export class MiotPlayer {
     }
     this.persist()
     this.maybePrepareRecommendations()
+    // 官方点歌晚到会用 REPLACE_ALL 顶掉落雪音源：只在指令明确成功时做取流确认
+    if (result === 'ok') this.armTakeoverGuard(generation)
 
     if (result === 'ok' && options.announce && this.settings.announce_song) await this.say(`正在播放 ${song.name}`)
     return true
@@ -889,6 +906,119 @@ export class MiotPlayer {
     }
   }
 
+  private armTakeoverGuard(generation: number): void {
+    this.takeoverAttempts = 0
+    this.takeoverDeadline = Date.now() + TAKEOVER_GUARD_WINDOW_MS
+    this.scheduleTakeoverCheck(generation, TAKEOVER_FIRST_CHECK_MS)
+  }
+
+  private scheduleTakeoverCheck(generation: number, delay: number): void {
+    if (this.takeoverTimer) clearTimeout(this.takeoverTimer)
+    this.takeoverTimer = setTimeout(() => {
+      this.takeoverTimer = null
+      void this.verifyStreamTakeover(generation)
+    }, delay)
+  }
+
+  private clearTakeoverGuard(): void {
+    if (this.takeoverTimer) clearTimeout(this.takeoverTimer)
+    this.takeoverTimer = null
+    this.takeoverDeadline = 0
+    this.takeoverAttempts = 0
+  }
+
+  /**
+   * 小爱官方点歌晚于我方指令到达时会用 REPLACE_ALL 顶掉落雪音源：
+   * 设备报 playing，却从未回拉我方播放地址。播放后短窗口内确认取流，
+   * 没有取流且仍在播放就重发播放指令夺回；彻底失败只标记错误，
+   * 不删歌也不停设备，避免和官方媒体会话反复互抢。
+   */
+  private async verifyStreamTakeover(generation: number): Promise<void> {
+    if (generation !== this.generation || this.status !== 'playing') return
+    const song = this.currentSong()
+    const url = this.currentPlayUrl
+    if (!song || !url) return
+    if (this.playReceiptUncertain) {
+      // 回执超时由 recoverUncertainPlayback 负责，不按抢占处理
+      this.clearTakeoverGuard()
+      return
+    }
+    if (getStreamFetchStats(url).count > 0) {
+      this.clearTakeoverGuard()
+      return
+    }
+    let state: MiotDevicePlayState | null = null
+    try {
+      state = await this.controller.getPlayState(this.accountId, this.deviceId)
+    } catch { /* ignore */ }
+    if (generation !== this.generation || this.status !== 'playing') return
+    const fetchCount = getStreamFetchStats(url).count
+    if (fetchCount > 0) {
+      this.clearTakeoverGuard()
+      return
+    }
+    if (!state) {
+      if (Date.now() < this.takeoverDeadline) this.scheduleTakeoverCheck(generation, TAKEOVER_CHECK_INTERVAL_MS)
+      else this.failTakenOverPlayback()
+      return
+    }
+    if (!isPlaybackTakenOver({ fetchCount, deviceStatus: state.status, receiptUncertain: this.playReceiptUncertain })) {
+      // 设备已暂停/停止或未在播放：交给状态轮询处理
+      this.clearTakeoverGuard()
+      return
+    }
+    if (this.takeoverAttempts >= MAX_TAKEOVER_RECLAIMS || Date.now() >= this.takeoverDeadline) {
+      this.failTakenOverPlayback()
+      return
+    }
+
+    this.takeoverAttempts++
+    let result: MiotPlayCommandResult = 'failed'
+    try {
+      result = await this.controller.playUrl(this.accountId, this.deviceId, url, { title: song.name, artist: song.singer })
+    } catch (err: any) {
+      miotLog.warn(`[MIoT] 夺回播放下发异常: ${err?.message || err}`)
+    }
+    if (generation !== this.generation || this.status !== 'playing') return
+    if (result === 'timeout') {
+      this.playReceiptUncertain = true
+      this.playRecoveryAttempts = 0
+      this.scheduleStatusPoll(CONTROL_TIMEOUT_RECHECK_MS)
+      this.clearTakeoverGuard()
+      miotLog.warn(`[MIoT] 夺回播放回执超时，转由状态回读确认: ${song.name} - ${song.singer}`)
+      return
+    }
+    if (result === 'failed') {
+      miotLog.warn(`[MIoT] 夺回播放下发失败（第 ${this.takeoverAttempts} 次）: ${song.name} - ${song.singer}`)
+      if (Date.now() < this.takeoverDeadline) this.scheduleTakeoverCheck(generation, TAKEOVER_CHECK_INTERVAL_MS)
+      else this.failTakenOverPlayback()
+      return
+    }
+
+    this.positionBase = 0
+    this.startedAt = Date.now()
+    this.playStartedAt = this.startedAt
+    this.playConfirmed = false
+    this.playingSamples = 0
+    this.loopDetectionHits = 0
+    this.updatedAt = Date.now()
+    this.persist()
+    this.scheduleEndTimer()
+    this.scheduleStatusPoll()
+    miotLog.info(`[MIoT] 检测到官方播放抢占，已重发落雪音源（第 ${this.takeoverAttempts} 次）: ${song.name} - ${song.singer}`)
+    if (Date.now() < this.takeoverDeadline) this.scheduleTakeoverCheck(generation, TAKEOVER_CHECK_INTERVAL_MS)
+  }
+
+  private failTakenOverPlayback(): void {
+    const song = this.currentSong()
+    this.clearTimers()
+    this.status = 'error'
+    this.error = '音箱未拉取落雪音源，疑似被官方播放抢占'
+    this.updatedAt = Date.now()
+    this.persist()
+    miotLog.warn(`[MIoT] 取流守护失败: ${song?.name ?? ''} - ${song?.singer ?? ''}，保留歌曲与队列，不停止设备`)
+  }
+
   async pause(): Promise<'paused' | 'stopped' | 'failed'> {
     await this.ensureLoaded()
     if (this.status === 'loading') {
@@ -1158,6 +1288,15 @@ export class MiotPlayer {
 
   isPlaying(): boolean {
     return this.status === 'playing'
+  }
+
+  /** 语音应答显示小爱官方路线正在播放：延长取流守护，等官方指令落地后再确认/夺回 */
+  noteOfficialPlaybackRisk(): void {
+    if (this.status !== 'playing' || !this.currentPlayUrl || this.playReceiptUncertain) return
+    if (getStreamFetchStats(this.currentPlayUrl).count > 0) return
+    this.takeoverDeadline = Math.max(this.takeoverDeadline, Date.now() + TAKEOVER_RISK_WINDOW_MS)
+    if (!this.takeoverTimer) this.scheduleTakeoverCheck(this.generation, TAKEOVER_CHECK_INTERVAL_MS)
+    miotLog.info(`[MIoT] 应答显示官方路线在播放，取流守护延长至 ${Math.round(TAKEOVER_RISK_WINDOW_MS / 1000)}s device=${this.deviceId}`)
   }
 
   getDurationLabel(): string {

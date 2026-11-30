@@ -44,18 +44,37 @@ const recordStreamFetch = (token: string, now: number): void => {
   fetches.push(now)
 }
 
+const streamTokenFromUrl = (url: string): string => {
+  if (!url) return ''
+  const at = url.indexOf(STREAM_PREFIX)
+  if (at < 0) return ''
+  return url.slice(at + STREAM_PREFIX.length).split(/[.?/]/)[0]
+}
+
 /**
  * 试听/截断流播完后音箱会立即重拉同一地址并提示“没有版权”，
  * 设备状态却一直是 playing，不触发停止事件，只能靠拉流频率识别。
  */
 export const isStreamUrlLooping = (url: string, now = Date.now()): boolean => {
-  if (!url) return false
-  const marker = '/api/miot/stream/'
-  const at = url.indexOf(marker)
-  if (at < 0) return false
-  const token = url.slice(at + marker.length).split(/[.?/]/)[0]
+  const token = streamTokenFromUrl(url)
+  if (!token) return false
   const fetches = fetchHistory.get(token)
   return !!fetches && isStreamFetchLoop(fetches, now)
+}
+
+export interface StreamFetchStats {
+  /** 当前 ticket 被设备 GET 的总次数（保留窗口内） */
+  count: number
+  /** 最近一次 GET 时间戳，0 表示从未拉取 */
+  lastAt: number
+}
+
+/** 查看播放地址是否真的被音箱拉取过，用于识别官方媒体会话抢占 */
+export const getStreamFetchStats = (url: string): StreamFetchStats => {
+  const token = streamTokenFromUrl(url)
+  const fetches = token ? fetchHistory.get(token) : undefined
+  if (!fetches || fetches.length === 0) return { count: 0, lastAt: 0 }
+  return { count: fetches.length, lastAt: fetches[fetches.length - 1] }
 }
 
 const isLocalHost = (host: string): boolean => {

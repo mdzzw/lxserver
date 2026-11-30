@@ -46,6 +46,10 @@ const AI_LIST_BATCH = 20
 
 /** 这些口令不改变播放内容，语音唤醒打断流播放后需要恢复 */
 const RESUME_AFTER_COMMANDS = new Set(['set_volume', 'favorite', 'favorite_to', 'dislike_song', 'dislike_artist', 'dislike_album', 'sleep_timer', 'cancel_sleep_timer', 'query_sleep_timer'])
+/** 会更换播放内容、可能与小爱官方音乐路线抢占设备的命令 */
+const PLAY_CONTENT_COMMANDS = new Set(['play_playlist', 'play_chart', 'play_artist', 'play_song', 'play_index', 'play_random', 'play_hot'])
+/** 应答出现这些措辞说明小爱官方路线也在播放，需要延长取流守护 */
+const OFFICIAL_PLAYBACK_ANSWER_RE = /为你播放|即将播放|正在播放/
 
 export interface MiotVoiceMatch {
   command: MiotVoiceCommand
@@ -841,6 +845,12 @@ export class MiotVoiceMonitor {
       deviceName: this.deviceName,
       resolveIntent: (text: string) => this.context.resolveIntent(this.accountId, this.deviceId, text),
     })
+
+    if (player && result.executed && result.command && PLAY_CONTENT_COMMANDS.has(result.command)
+      && OFFICIAL_PLAYBACK_ANSWER_RE.test(message.answer || '')) {
+      // 官方点歌可能晚于我方指令落地并顶掉落雪音源，进入取流守护确认/夺回
+      player.noteOfficialPlaybackRisk()
+    }
 
     const resumeNeeded = wasPlaying && !result.skipResume && (!result.command || RESUME_AFTER_COMMANDS.has(result.command))
     if (resumeNeeded && player) await player.ensureDevicePlaying()

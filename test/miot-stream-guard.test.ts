@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   classifyDeviceStop,
+  isPlaybackTakenOver,
   isStreamFetchLoop,
   STREAM_FAIL_WINDOW_MS,
   STREAM_LOOP_MIN_FETCHES,
@@ -74,4 +75,21 @@ test('fewer re-fetches than the threshold are not a loop', () => {
 
 test('no fetches is not a loop', () => {
   assert.equal(isStreamFetchLoop([], now), false)
+})
+
+test('playing without any stream fetch means official playback took over', () => {
+  assert.equal(isPlaybackTakenOver({ fetchCount: 0, deviceStatus: 1, receiptUncertain: false }), true)
+})
+
+test('a fetched stream is not a takeover', () => {
+  assert.equal(isPlaybackTakenOver({ fetchCount: 1, deviceStatus: 1, receiptUncertain: false }), false)
+})
+
+test('uncertain control receipt is handled by recovery, not takeover', () => {
+  assert.equal(isPlaybackTakenOver({ fetchCount: 0, deviceStatus: 1, receiptUncertain: true }), false)
+})
+
+test('paused or stopped device is not a takeover', () => {
+  assert.equal(isPlaybackTakenOver({ fetchCount: 0, deviceStatus: 2, receiptUncertain: false }), false)
+  assert.equal(isPlaybackTakenOver({ fetchCount: 0, deviceStatus: 0, receiptUncertain: false }), false)
 })

@@ -54,3 +54,14 @@ export const isStreamFetchLoop = (fetches: readonly number[], now: number): bool
   }
   return count >= STREAM_LOOP_MIN_FETCHES
 }
+
+/**
+ * 设备上报 playing 却始终没有回拉我方播放地址，说明发声的是别的媒体会话
+ * （典型为小爱官方点歌晚到，用 REPLACE_ALL 顶掉了刚落雪下发的流）。
+ * 回执超时的设备可能本来就没收到播放指令，不能据此判断被抢占。
+ */
+export const isPlaybackTakenOver = (context: {
+  fetchCount: number
+  deviceStatus: number
+  receiptUncertain: boolean
+}): boolean => !context.receiptUncertain && context.deviceStatus === 1 && context.fetchCount === 0
