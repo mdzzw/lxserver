@@ -65,3 +65,24 @@ export const isPlaybackTakenOver = (context: {
   deviceStatus: number
   receiptUncertain: boolean
 }): boolean => !context.receiptUncertain && context.deviceStatus === 1 && context.fetchCount === 0
+
+/**
+ * AI 内部提问会打断当前播放，小爱可能借机起播官方音源。
+ * 提问结束后设备仍上报 playing，但播放进度明显落后我方时钟、
+ * 提问期间没有新的拉流请求、也没有存活的拉流连接，说明落雪音源已被顶掉。
+ * 没有 position 的型号无法区分，不据此重发，避免误重启正常播放。
+ */
+export const isStreamPreemptedAfterAsk = (context: {
+  hasPosition: boolean
+  positionGapSec: number
+  newFetches: number
+  activeStreams: number
+  deviceStatus: number
+  receiptUncertain: boolean
+  positionGapLimitSec: number
+}): boolean => !context.receiptUncertain &&
+  context.deviceStatus === 1 &&
+  context.hasPosition &&
+  context.positionGapSec > context.positionGapLimitSec &&
+  context.newFetches === 0 &&
+  context.activeStreams === 0

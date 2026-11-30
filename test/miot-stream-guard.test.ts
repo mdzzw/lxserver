@@ -4,6 +4,7 @@ import {
   classifyDeviceStop,
   isPlaybackTakenOver,
   isStreamFetchLoop,
+  isStreamPreemptedAfterAsk,
   STREAM_FAIL_WINDOW_MS,
   STREAM_LOOP_MIN_FETCHES,
   STREAM_LOOP_WINDOW_MS,
@@ -92,4 +93,33 @@ test('uncertain control receipt is handled by recovery, not takeover', () => {
 test('paused or stopped device is not a takeover', () => {
   assert.equal(isPlaybackTakenOver({ fetchCount: 0, deviceStatus: 2, receiptUncertain: false }), false)
   assert.equal(isPlaybackTakenOver({ fetchCount: 0, deviceStatus: 0, receiptUncertain: false }), false)
+})
+
+const askContext = {
+  hasPosition: true,
+  positionGapSec: 30,
+  newFetches: 0,
+  activeStreams: 0,
+  deviceStatus: 1,
+  receiptUncertain: false,
+  positionGapLimitSec: 10,
+}
+
+test('playing with a lagging position and no stream activity means preempted after an AI ask', () => {
+  assert.equal(isStreamPreemptedAfterAsk(askContext), true)
+})
+
+test('fresh fetches or a live stream connection prove our audio is still playing', () => {
+  assert.equal(isStreamPreemptedAfterAsk({ ...askContext, newFetches: 1 }), false)
+  assert.equal(isStreamPreemptedAfterAsk({ ...askContext, activeStreams: 1 }), false)
+})
+
+test('position close to our clock is normal playback, not preemption', () => {
+  assert.equal(isStreamPreemptedAfterAsk({ ...askContext, positionGapSec: 8 }), false)
+})
+
+test('devices without position, paused devices and uncertain receipts are not preempted', () => {
+  assert.equal(isStreamPreemptedAfterAsk({ ...askContext, hasPosition: false }), false)
+  assert.equal(isStreamPreemptedAfterAsk({ ...askContext, deviceStatus: 2 }), false)
+  assert.equal(isStreamPreemptedAfterAsk({ ...askContext, receiptUncertain: true }), false)
 })

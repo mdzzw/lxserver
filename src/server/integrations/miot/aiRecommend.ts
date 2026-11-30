@@ -59,8 +59,9 @@ export const songTypeCacheKey = (song: MiotSong): string => {
   return `${normalizeText(song?.name)}|${normalizeText(song?.singer)}|${normalizeText(album)}`
 }
 
+// 提示词以歌名开头时小爱会把它当成点歌指令直接播放官方音源，必须先明确只做分类
 export const DEFAULT_CLASSIFY_PROMPT_TEMPLATE =
-  '{song}。只回复一句话：少爷将继续为您推荐（类型），不要解释。类型只能是：{types}。'
+  '只回答歌曲类型，不要播放、不要搜索，也不要执行任何播放操作。歌曲「{song}」属于哪种类型？只回复一句话：少爷将继续为您推荐（类型），不要解释。类型只能是：{types}。'
 
 export const buildClassifyPrompt = (song: MiotSong, template?: string): string => {
   const title = String(song?.name || '').trim()

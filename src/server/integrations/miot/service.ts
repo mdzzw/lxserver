@@ -43,6 +43,7 @@ import { MiotCloudClient } from './miotCloud'
 import type { MiotCloudRefreshResult } from './miotCloud'
 import { MiotPlayer } from './player'
 import { MiotQRLogin } from './qrcode'
+import type { StreamFetchStats } from './stream'
 import { MiotStore, getDeviceKey } from './store'
 import { MiotVoiceMonitor, handleVoiceQuery } from './voice'
 import type {
@@ -536,8 +537,9 @@ class MiotService implements MiotDeviceController {
 
   /**
    * 内部提问只认发问之后产生、含标记且未消费过的新对话记录（水位线防止重试复用旧回答）。
-   * 播放回执类回答（官方点播应答）不算真实回答，先继续等一小段宽限时间，
-   * 仍无有效回答时把它交回上层决定重试或兜底。
+   * 播放回执类回答（官方点播应答）不算真实回答，默认继续等一小段宽限时间；
+   * abortOnNoise=true 时立即返回回执交给上层放弃本次提问——小爱把问题当点歌执行，
+   * 继续等待或重试只会反复起播官方音源。
    */
   private async askSpeaker(
     accountId: string,
@@ -550,6 +552,7 @@ class MiotService implements MiotDeviceController {
     lockWaitMs: number,
     timeoutMessage: string,
     validate?: (answer: string) => boolean,
+    abortOnNoise = false,
   ): Promise<string> {
     const key = getDeviceKey(accountId, deviceId)
     const release = await this.acquireAiLock(key, lockWaitMs)
@@ -586,6 +589,7 @@ class MiotService implements MiotDeviceController {
         if (!validate || validate(item.answer)) return item.answer
         lastAnswer = item.answer
         if (!isPlaybackNoiseAnswer(item.answer)) return item.answer
+        if (abortOnNoise) return item.answer
         lastNoiseAt = Date.now()
         miotLog.info(`[MIoT] ${marker} 收到播放回执，继续等待真实回答: ${item.answer.slice(0, 80)}`)
       }
@@ -599,6 +603,8 @@ class MiotService implements MiotDeviceController {
   /**
    * 带重试的 AI 询问：首次额度由调用方预扣，每次重试再扣一次；
    * 超时/异常重试，validate 判定回答不可用（如分类无法识别）同样重试。
+   * abortOnNoise=true 时播放回执直接作为最终结果返回，不再重试——
+   * 每次重试都会重新下发文本指令，小爱会再次起播官方音源。
    * 全部尝试失败时抛出最后一次错误；只有回答不可用时返回最后一次回答，交给调用方兜底。
    */
   private async askSpeakerWithRetry(
@@ -612,6 +618,7 @@ class MiotService implements MiotDeviceController {
     timeoutMessage: string,
     retries: number,
     validate?: (answer: string) => boolean,
+    abortOnNoise = false,
   ): Promise<string> {
     const attempts = 1 + normalizeAiRetryCount(retries)
     let lastAnswer = ''
@@ -635,13 +642,15 @@ class MiotService implements MiotDeviceController {
           lockWaitMs,
           timeoutMessage,
           validate,
+          abortOnNoise,
         )
         lastAnswer = answer
         lastError = null
         if (!validate || validate(answer)) return answer
         const noise = isPlaybackNoiseAnswer(answer)
         if (noise) retryDelay = AI_RETRY_NOISE_DELAY_MS
-        miotLog.warn(`[MIoT] ${marker} 回答无法识别（第 ${attempt}/${attempts} 次${noise ? '，播放回执' : ''}）: ${answer.slice(0, 120)}`)
+        miotLog.warn(`[MIoT] ${marker} 回答无法识别（第 ${attempt}/${attempts} 次${noise ? `，播放回执${abortOnNoise ? '，已停止重试' : ''}` : ''}）: ${answer.slice(0, 120)}`)
+        if (noise && abortOnNoise) return lastAnswer
       } catch (err: any) {
         lastError = err
         const message = String(err?.message || err)
@@ -661,6 +670,7 @@ class MiotService implements MiotDeviceController {
     accountId: string,
     deviceId: string,
     song: MiotSong,
+    beforeAsk?: () => void,
   ): Promise<{ type: string; cached: boolean }> {
     const cacheKey = songTypeCacheKey(song)
     const cached = this.store.getSongType(cacheKey)
@@ -684,6 +694,7 @@ class MiotService implements MiotDeviceController {
       note: `AI 分类请求：${song.name}${song.singer ? ` - ${song.singer}` : ''}`,
     })
 
+    beforeAsk?.()
     const answer = await this.askSpeakerWithRetry(
       accountId,
       deviceId,
@@ -695,6 +706,8 @@ class MiotService implements MiotDeviceController {
       'AI 分类超时，小爱没有返回类型',
       normalizeAiRetryCount(settings.ai_retry_count),
       value => !!parseSongType(value),
+      // 小爱把分类问题当成点歌执行时只会回播放回执，再重试会反复起播官方音源
+      true,
     )
     this.resetAiFailure(getDeviceKey(accountId, deviceId))
 
@@ -991,15 +1004,19 @@ class MiotService implements MiotDeviceController {
     let type: string = guessSongType(seed)
 
     if (settings.ai_recommend_enabled) {
+      let streamBaseline: StreamFetchStats | null = null
       try {
-        const result = await this.classifySongType(accountId, deviceId, seed)
+        const result = await this.classifySongType(accountId, deviceId, seed, () => {
+          streamBaseline = player?.captureStreamFetchStats() ?? null
+        })
         if (result.type) type = result.type
         if (result.cached) miotLog.info(`[MIoT] AI 分类命中缓存: "${seed.name}" → ${result.type}`)
       } catch (err: any) {
         await this.handleAiFailure(accountId, deviceId, err, player)
       } finally {
-        // 分类提问会打断音箱当前播放，回答问题后恢复；歌曲已自然结束时不要重播
-        if (player) await player.ensureDevicePlaying(false)
+        // 分类提问会打断音箱当前播放，回答问题后恢复；被官方会话顶掉时按基线重发落雪音源；
+        // 歌曲已自然结束时不要重播
+        if (player) await player.ensureDevicePlaying(false, streamBaseline ?? undefined)
       }
     }
 

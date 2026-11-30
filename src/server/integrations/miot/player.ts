@@ -2,11 +2,13 @@ import { LIST_IDS } from '@/constants'
 import { songKey } from './aiRecommend'
 import { addSongToList, addSongToLoved, isSongLoved, loadPlaylist, removeSongFromList, removeSongFromLoved, type LoadedPlaylist } from './library'
 import { miotLog } from './log'
+import { shouldContinueWithRecommendations } from './recommendQueue'
 import { normalizePlayMode, type MiotStore } from './store'
-import { createStreamUrl, getStreamFetchStats, isStreamUrlLooping } from './stream'
+import { createStreamUrl, getStreamFetchStats, isStreamUrlActive, isStreamUrlLooping, type StreamFetchStats } from './stream'
 import {
   classifyDeviceStop,
   isPlaybackTakenOver,
+  isStreamPreemptedAfterAsk,
   STREAM_CONFIRM_POSITION_SEC,
   STREAM_CONFIRM_SAMPLES,
   STREAM_FAIL_VERIFY_MS,
@@ -50,6 +52,10 @@ const TAKEOVER_GUARD_WINDOW_MS = 25000
 const TAKEOVER_RISK_WINDOW_MS = 45000
 /** 同一首最多重发播放指令夺回的次数 */
 const MAX_TAKEOVER_RECLAIMS = 2
+/** 分类等 AI 提问结束后，设备进度落后我方时钟超过该秒数才认定被官方会话顶掉 */
+const ASK_POSITION_GAP_SEC = 10
+/** 分类等 AI 提问导致落雪音源被顶掉时，同一首最多重发一次，避免与官方会话互抢 */
+const MAX_ASK_RECLAIMS = 1
 
 export interface MiotPlayerContext {
   store: MiotStore
@@ -134,6 +140,7 @@ export class MiotPlayer {
   private takeoverAttempts = 0
   private takeoverTimer: ReturnType<typeof setTimeout> | null = null
   private takeoverDeadline = 0
+  private askReclaimAttempts = 0
   private autoRecommend = false
   private recommendSeed: MiotSong | null = null
   private recommendType = ''
@@ -489,6 +496,7 @@ export class MiotPlayer {
     this.playingSamples = 0
     this.streamFailureHandling = false
     this.loopDetectionHits = 0
+    this.askReclaimAttempts = 0
     this.updatedAt = Date.now()
     if (this.autoRecommend) this.recommendPlayed.add(songKey(song))
     if (result === 'timeout') {
@@ -552,12 +560,14 @@ export class MiotPlayer {
     }
     let nextIndex = this.nextIndex()
     // 队列播到末尾（含循环/随机模式下的单曲队列）时优先续播同类推荐，而不是回头重播
-    const atQueueEnd = this.index >= this.songs.length - 1
-    const shouldRecommend = this.autoRecommend && !!this.recommendSeed && (
-      nextIndex === null ||
-      (atQueueEnd && (this.mode === 'loop' || this.mode === 'order')) ||
-      (atQueueEnd && this.songs.length === 1 && nextIndex === this.index)
-    )
+    const shouldRecommend = shouldContinueWithRecommendations({
+      autoRecommend: this.autoRecommend,
+      hasSeed: !!this.recommendSeed,
+      mode: this.mode,
+      index: this.index,
+      length: this.songs.length,
+      nextIndex,
+    })
     if (shouldRecommend) {
       const pool = this.recommendPool.length > 0 ? this.recommendPool : await this.prepareRecommendations()
       if (generation !== this.generation) return
@@ -1115,10 +1125,27 @@ export class MiotPlayer {
     await this.ensureLoaded()
     this.resetStreamFailureState()
     // 上一首因删除歌曲而失败时，index 已指向补位歌曲，直接播它
-    const nextIndex = this.status === 'error' && this.lastFailureRemoved && this.index < this.songs.length
+    let nextIndex = this.status === 'error' && this.lastFailureRemoved && this.index < this.songs.length
       ? this.index
       : this.nextIndex()
-    if (nextIndex === null || nextIndex < 0) return false
+    if (nextIndex === null || nextIndex < 0) {
+      // 与自然播完一致：队尾改用已备好的同类推荐，单曲点歌队列不会再卡在“没有下一首”
+      if (shouldContinueWithRecommendations({
+        autoRecommend: this.autoRecommend,
+        hasSeed: !!this.recommendSeed,
+        mode: this.mode,
+        index: this.index,
+        length: this.songs.length,
+        nextIndex,
+      })) {
+        const pool = this.recommendPool.length > 0 ? this.recommendPool : await this.prepareRecommendations()
+        if (pool.length > 0) {
+          this.appendRecommendations(pool)
+          nextIndex = this.nextIndex()
+        }
+      }
+      if (nextIndex === null || nextIndex < 0) return false
+    }
     return this.playWithSkip(nextIndex, MAX_CONSECUTIVE_SKIP, { consumeSleepSong: true })
   }
 
@@ -1324,6 +1351,12 @@ export class MiotPlayer {
     miotLog.info(`[MIoT] 应答显示官方路线在播放，取流守护延长至 ${Math.round(TAKEOVER_RISK_WINDOW_MS / 1000)}s device=${this.deviceId}`)
   }
 
+  /** AI 提问前的取流基线：提问结束后据此判断提问期间落雪流是否还活着 */
+  captureStreamFetchStats(): StreamFetchStats | null {
+    if (this.status !== 'playing' || !this.currentPlayUrl) return null
+    return getStreamFetchStats(this.currentPlayUrl)
+  }
+
   getDurationLabel(): string {
     return formatDuration(this.duration)
   }
@@ -1336,8 +1369,9 @@ export class MiotPlayer {
    * 语音唤醒会打断流播放。若设备实际已暂停/停止，恢复当前歌曲；
    * 未被打断则什么都不做。replayIfStopped=false 用于 AI 分类后恢复：
    * 歌曲可能已自然结束，不能把上一首重新推流。
+   * streamBaseline：AI 提问前的取流基线，设备仍在播放时据此识别官方会话抢占。
    */
-  async ensureDevicePlaying(replayIfStopped = true): Promise<void> {
+  async ensureDevicePlaying(replayIfStopped = true, streamBaseline?: StreamFetchStats): Promise<void> {
     if (this.status !== 'playing') return
     await new Promise(resolve => setTimeout(resolve, 1200))
     if (this.status !== 'playing') return
@@ -1345,7 +1379,11 @@ export class MiotPlayer {
     try {
       state = await this.controller.getPlayState(this.accountId, this.deviceId)
     } catch { /* ignore */ }
-    if (!state || state.status === 1 || this.status !== 'playing') return
+    if (!state || this.status !== 'playing') return
+    if (state.status === 1) {
+      if (streamBaseline) await this.reclaimStreamAfterAsk(state, streamBaseline)
+      return
+    }
     if (state.status === 2 && await this.controller.resume(this.accountId, this.deviceId)) {
       this.playReceiptUncertain = false
       this.playRecoveryAttempts = 0
@@ -1355,6 +1393,64 @@ export class MiotPlayer {
       return
     }
     if (state.status === 0 && replayIfStopped) await this.playWithSkip(this.index, MAX_CONSECUTIVE_SKIP)
+  }
+
+  /**
+   * AI 提问（分类）会打断当前播放，小爱可能借机起播官方音源。
+   * 提问结束后设备仍报播放中，但进度明显落后我方时钟、提问期间没有新拉流、
+   * 也没有存活的拉流连接时，判定落雪音源被顶掉，重发一次当前歌曲。
+   * 没有 position 的型号无法区分，不做处理，避免误重启正常播放。
+   */
+  private async reclaimStreamAfterAsk(state: MiotDevicePlayState, baseline: StreamFetchStats): Promise<void> {
+    const url = this.currentPlayUrl
+    const song = this.currentSong()
+    if (!url || !song || this.status !== 'playing') return
+    const stats = getStreamFetchStats(url)
+    if (!isStreamPreemptedAfterAsk({
+      hasPosition: state.hasPosition,
+      positionGapSec: Math.abs(state.position - this.position()),
+      newFetches: stats.count - baseline.count,
+      activeStreams: isStreamUrlActive(url) ? 1 : 0,
+      deviceStatus: state.status,
+      receiptUncertain: this.playReceiptUncertain,
+      positionGapLimitSec: ASK_POSITION_GAP_SEC,
+    })) return
+    if (this.askReclaimAttempts >= MAX_ASK_RECLAIMS) {
+      miotLog.warn(`[MIoT] AI 提问后落雪音源仍未恢复（已重发 ${this.askReclaimAttempts} 次）: ${song.name} - ${song.singer}`)
+      return
+    }
+    const generation = this.generation
+    this.askReclaimAttempts++
+    let result: MiotPlayCommandResult = 'failed'
+    try {
+      result = await this.controller.playUrl(this.accountId, this.deviceId, url, { title: song.name, artist: song.singer })
+    } catch (err: any) {
+      miotLog.warn(`[MIoT] AI 提问后重发播放异常: ${err?.message || err}`)
+    }
+    if (generation !== this.generation || this.status !== 'playing') return
+    if (result === 'timeout') {
+      this.playReceiptUncertain = true
+      this.playRecoveryAttempts = 0
+      this.scheduleStatusPoll(CONTROL_TIMEOUT_RECHECK_MS)
+      miotLog.warn(`[MIoT] AI 提问后重发播放回执超时，转由状态回读确认: ${song.name} - ${song.singer}`)
+      return
+    }
+    if (result === 'failed') {
+      miotLog.warn(`[MIoT] AI 提问后重发落雪音源失败: ${song.name} - ${song.singer}`)
+      return
+    }
+    this.playReceiptUncertain = false
+    this.positionBase = 0
+    this.startedAt = Date.now()
+    this.playStartedAt = this.startedAt
+    this.playConfirmed = false
+    this.playingSamples = 0
+    this.loopDetectionHits = 0
+    this.updatedAt = Date.now()
+    this.persist()
+    this.scheduleEndTimer()
+    this.scheduleStatusPoll()
+    miotLog.info(`[MIoT] AI 提问后落雪音源被顶掉，已重发当前歌曲（第 ${this.askReclaimAttempts} 次）: ${song.name} - ${song.singer}`)
   }
 
   shutdown(): void {

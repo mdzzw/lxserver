@@ -52,3 +52,22 @@ test('marker, empty content and missing messages are ignored', () => {
     { timestamp: 1000, answer: '随机听歌：摇滚' },
   )
 })
+
+test('classify prompt forbids playback before naming the song', async () => {
+  // aiRecommend 依赖音乐 SDK 与用户目录，加载前准备最小的全局环境
+  if (!(global as any).lx) {
+    const fs = await import('node:fs')
+    const os = await import('node:os')
+    const path = await import('node:path')
+    const dataPath = fs.mkdtempSync(path.join(os.tmpdir(), 'lx-miot-ask-'))
+    const userPath = fs.mkdtempSync(path.join(os.tmpdir(), 'lx-miot-users-'))
+    ;(global as any).lx = { dataPath, userPath }
+  }
+  const { buildClassifyPrompt, DEFAULT_CLASSIFY_PROMPT_TEMPLATE } = await import('../src/server/integrations/miot/aiRecommend')
+  assert.match(DEFAULT_CLASSIFY_PROMPT_TEMPLATE, /^只回答歌曲类型，不要播放/)
+  const prompt = buildClassifyPrompt({ id: '1', name: '加油鸭', singer: '元气少女', source: 'wy' })
+  assert.ok(prompt.startsWith(`${AI_CLASSIFY_MARKER}：`))
+  assert.match(prompt, /不要播放/)
+  assert.match(prompt, /「加油鸭，元气少女」/)
+  assert.ok(prompt.indexOf('不要播放') < prompt.indexOf('加油鸭'))
+})

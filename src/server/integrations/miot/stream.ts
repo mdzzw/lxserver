@@ -18,6 +18,8 @@ const FETCH_HISTORY_TTL_MS = 2 * 60 * 1000
 const tickets = new Map<string, MiotStreamTicket>()
 /** 设备端对同一播放地址的 GET 时间戳（升序），用于识别试听/截断流循环 */
 const fetchHistory = new Map<string, number[]>()
+/** 正在传输中的 GET 连接数，用于判断落雪流是否还活着（长连接不会产生新的拉流记录） */
+const activeStreams = new Map<string, number>()
 let lastExternalHost = ''
 
 setInterval(() => {
@@ -75,6 +77,12 @@ export const getStreamFetchStats = (url: string): StreamFetchStats => {
   const fetches = token ? fetchHistory.get(token) : undefined
   if (!fetches || fetches.length === 0) return { count: 0, lastAt: 0 }
   return { count: fetches.length, lastAt: fetches[fetches.length - 1] }
+}
+
+/** 播放地址当前是否还有正在传输的连接：长连接播放大文件时不会产生新的拉流记录 */
+export const isStreamUrlActive = (url: string): boolean => {
+  const token = streamTokenFromUrl(url)
+  return !!token && (activeStreams.get(token) || 0) > 0
 }
 
 const isLocalHost = (host: string): boolean => {
@@ -259,7 +267,15 @@ export const handleMiotStream = async (req: http.IncomingMessage, res: http.Serv
     return true
   }
   ticket.lastAccessAt = Date.now()
-  if (req.method === 'GET') recordStreamFetch(token, ticket.lastAccessAt)
+  if (req.method === 'GET') {
+    recordStreamFetch(token, ticket.lastAccessAt)
+    activeStreams.set(token, (activeStreams.get(token) || 0) + 1)
+    res.once('close', () => {
+      const remaining = (activeStreams.get(token) || 0) - 1
+      if (remaining > 0) activeStreams.set(token, remaining)
+      else activeStreams.delete(token)
+    })
+  }
 
   try {
     if (ticket.kind === 'local' && ticket.localTrack) {
