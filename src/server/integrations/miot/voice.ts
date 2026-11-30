@@ -1,10 +1,12 @@
 import { createPlaylist, findPlaylist } from './library'
+import { correctedSearchTerms } from './aiCorrect'
 import { fetchChartSongs, parseSongType, songKey } from './aiRecommend'
 import { getSongAlbumName, setAlbumDisliked, setArtistsDisliked, setSongDisliked } from './dislike'
 import type { MiotVoiceIntentResult } from './aiIntent'
 import { miotLog } from './log'
 import { loadOnlineChartSongs, loadOnlinePlaylistSongs, normalizeChartQuery, searchOnlinePlaylist } from './onlineLibrary'
 import type { MiotPlayer } from './player'
+import { hasConfidentSongMatch } from './queryMatch'
 import { normalizePlayMode } from './store'
 import { pickRandomLocalSongs, searchSongs } from './resolver'
 import type { MiotSettings, MiotSong, MiotVoiceCommand, MiotVoiceMessage, MiotVoiceTestResult } from './types'
@@ -62,6 +64,8 @@ export interface MiotVoiceExecuteContext {
   settings: MiotSettings
   deviceName: string
   resolveIntent?: (query: string) => Promise<MiotVoiceIntentResult>
+  /** 搜索不可靠时借小爱纠正歌名（语音识别错别字），返回可重新搜索的名称 */
+  correctSongName?: (query: string) => Promise<string | null>
 }
 
 export interface MiotVoiceMonitorContext {
@@ -72,6 +76,7 @@ export interface MiotVoiceMonitorContext {
   getLatestAsk(accountId: string, deviceId: string, hardware: string, limit: number): Promise<Array<{ timestamp_ms: number; query: string; answer: string }> | null>
   isInternalQuery(question: string): boolean
   resolveIntent(accountId: string, deviceId: string, query: string): Promise<MiotVoiceIntentResult>
+  correctSongName(accountId: string, deviceId: string, query: string): Promise<string | null>
   onMessage(message: MiotVoiceMessage): void
 }
 
@@ -329,6 +334,13 @@ const needsIntent = (match: MiotVoiceMatch | null): boolean => {
   return false
 }
 
+/** 切到歌单/榜单/热门等其他播放源：优先恢复点歌前记忆的模式，没有记忆时沿用单曲模式回落顺序 */
+const prepareListPlayback = async (player: MiotPlayer): Promise<void> => {
+  if (await player.restoreModeBeforeAi()) return
+  const view = await player.getView()
+  if (view.mode === 'single' || view.mode === 'singlePlay') await player.setMode('order')
+}
+
 const executeCommand = async (
   match: MiotVoiceMatch,
   rawQuery: string,
@@ -343,6 +355,7 @@ const executeCommand = async (
   try {
     switch (type) {
       case 'play_playlist': {
+        await player.restoreModeBeforeAi()
         if (!argument) {
           const ok = await player.playPlaylist(settings.default_playlist_id, { announce: true })
           return { executed: ok, note: ok ? `播放默认歌单 ${settings.default_playlist_id}` : '默认歌单为空或播放失败' }
@@ -379,21 +392,48 @@ const executeCommand = async (
           await player.announce('请说歌名')
           return { executed: false, note: '缺少歌名' }
         }
-        const songs = await searchSongs(argument, username, 10)
+        const wanted = argument.trim()
+        let songs = await searchSongs(wanted, username, 10)
+        let matchedQuery = wanted
+        let correctionNote = ''
+        if (!hasConfidentSongMatch(wanted, songs)) {
+          // 搜索偏了（多为语音识别错别字）：先让小爱纠正歌名，再用纠正结果重搜
+          const corrected = context.correctSongName
+            ? await context.correctSongName(wanted).catch((err: any) => {
+                miotLog.warn(`[MIoT] 歌名纠正失败: ${err?.message || err}`)
+                return null
+              })
+            : null
+          songs = []
+          if (corrected && corrected !== wanted) {
+            for (const term of correctedSearchTerms(corrected)) {
+              const retried = await searchSongs(term, username, 10)
+              if (!hasConfidentSongMatch(corrected, retried)) continue
+              songs = retried
+              matchedQuery = term
+              break
+            }
+            if (songs.length > 0) {
+              correctionNote = `，歌名纠正「${wanted}」→「${corrected}」`
+              miotLog.info(`[MIoT] 歌名纠正生效 "${wanted}" → "${matchedQuery}"`)
+            }
+          }
+        }
         if (songs.length === 0) {
-          await player.announce(`没有找到 ${argument}`)
-          return { executed: false, note: `搜索无结果: ${argument}` }
+          await player.announce(`没有找到 ${wanted}`)
+          return { executed: false, note: `搜索无可靠结果: ${wanted}${correctionNote}` }
         }
         // 开启 AI 推歌时只播搜索第一名作为种子，播完由播放器续播同类推荐
         const autoRecommend = settings.ai_recommend_enabled
-        const ok = await player.playSongs(autoRecommend ? songs.slice(0, 1) : songs, `搜索：${argument}`, {
+        if (autoRecommend) await player.forceOrderForRecommend()
+        const ok = await player.playSongs(autoRecommend ? songs.slice(0, 1) : songs, `搜索：${matchedQuery}`, {
           announce: true,
           autoRecommend,
         })
         return {
           executed: ok,
           note: ok
-            ? `播放搜索 ${argument}（${songs[0].name}${autoRecommend ? '，AI 同类续播' : ''}）`
+            ? `播放搜索 ${matchedQuery}（${songs[0].name}${autoRecommend ? '，AI 同类续播' : ''}${correctionNote}）`
             : '播放失败',
         }
       }
@@ -430,6 +470,7 @@ const executeCommand = async (
           await player.announce('没有找到可以随机播放的歌曲')
           return { executed: false, note: '随机听歌无结果' }
         }
+        await player.restoreModeBeforeAi()
         await player.setMode('shuffle')
         const okRandom = await player.playSongs(songs, keyword ? `随机听歌 · ${keyword}` : '随便听听', { announce: true })
         return {
@@ -450,8 +491,7 @@ const executeCommand = async (
           await player.announce('没有找到热门歌曲')
           return { executed: false, note: '热门歌曲无结果' }
         }
-        const view = await player.getView()
-        if (view.mode === 'single' || view.mode === 'singlePlay') await player.setMode('order')
+        await prepareListPlayback(player)
         const listName = keyword ? `热门 · ${keyword}` : '热门歌曲'
         const okHot = await player.playSongs(songs, listName, { announce: true })
         return {
@@ -460,11 +500,10 @@ const executeCommand = async (
         }
       }
       case 'play_chart': {
+        await prepareListPlayback(player)
         const chartQuery = normalizeChartQuery(argument || match.keyword)
         const online = await loadOnlineChartSongs(chartQuery, username, AI_LIST_BATCH)
         if (online) {
-          const viewOnline = await player.getView()
-          if (viewOnline.mode === 'single' || viewOnline.mode === 'singlePlay') await player.setMode('order')
           const okOnline = await player.playSongs(online.songs, `榜单 · ${online.name}`, { announce: true })
           if (okOnline) {
             return { executed: true, note: `在线榜单 ${online.name}（${online.source}，${online.songs.length} 首）` }
@@ -485,8 +524,6 @@ const executeCommand = async (
           await player.announce(`没有找到榜单 ${chartQuery}`)
           return { executed: false, note: `榜单无结果: ${chartQuery}` }
         }
-        const viewLocal = await player.getView()
-        if (viewLocal.mode === 'single' || viewLocal.mode === 'singlePlay') await player.setMode('order')
         const okLocal = await player.playSongs(songs, `榜单 · ${chartQuery}（本地）`, { announce: true })
         return {
           executed: okLocal,
@@ -496,6 +533,7 @@ const executeCommand = async (
       case 'set_play_mode': {
         const mode = normalizePlayMode(match.command.param)
         await player.setMode(mode)
+        await player.clearModeBeforeAi()
         await player.announce(MODE_LABELS[mode] ?? '已切换播放模式')
         return { executed: true, note: `播放模式 → ${mode}` }
       }
@@ -844,6 +882,7 @@ export class MiotVoiceMonitor {
       settings,
       deviceName: this.deviceName,
       resolveIntent: (text: string) => this.context.resolveIntent(this.accountId, this.deviceId, text),
+      correctSongName: (text: string) => this.context.correctSongName(this.accountId, this.deviceId, text),
     })
 
     if (player && result.executed && result.command && PLAY_CONTENT_COMMANDS.has(result.command)

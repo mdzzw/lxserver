@@ -2,14 +2,22 @@ import { MINA_SID, TOKEN_REFRESH_THRESHOLD_HOURS, XIAOMI_IO_SID } from './consta
 import {
   AI_CLASSIFY_MARKER,
   AI_CLASSIFY_POLL_MS,
-  AI_CLASSIFY_TIMEOUT_MS,
+  AI_CORRECT_MARKER,
   AI_INTENT_MARKER,
   AI_INTENT_POLL_MS,
-  AI_INTENT_TIMEOUT_MS,
+  AI_NOISE_GRACE_MS,
+  AI_OTHER_TYPE,
+  AI_RECORD_SKEW_MS,
+  AI_RETRY_DELAY_MS,
+  AI_RETRY_NOISE_DELAY_MS,
   isAiInternalQuery,
+  normalizeAiClassifyTimeoutSec,
   normalizeAiFailureThreshold,
   normalizeAiFailureWindow,
+  normalizeAiIntentTimeoutSec,
+  normalizeAiRetryCount,
 } from './aiConstants'
+import { buildCorrectionPrompt, parseCorrectedName } from './aiCorrect'
 import {
   buildClassifyPrompt,
   collectRecommendations,
@@ -25,6 +33,7 @@ import {
   parseIntentAnswer,
   shouldAnalyzeIntent,
 } from './aiIntent'
+import { isPlaybackNoiseAnswer, selectLatestInternalAnswer } from './aiAsk'
 import type { MiotVoiceIntentResult } from './aiIntent'
 import { hashAccountKey, randomToken } from './crypto'
 import { miotLog } from './log'
@@ -95,6 +104,8 @@ class MiotService implements MiotDeviceController {
   private ioTokenTasks = new Map<string, Promise<MiotCloudRefreshResult>>()
   private aiLocks = new Map<string, Promise<void>>()
   private aiFailureStreaks = new Map<string, { count: number; lastAt: number }>()
+  /** 每个设备每种内部提问已消费到的对话时间戳，重试时不会重复拿旧回答 */
+  private askWatermarks = new Map<string, number>()
   private voiceLog: MiotVoiceMessage[] = []
   private started = false
 
@@ -396,6 +407,7 @@ class MiotService implements MiotDeviceController {
         voice_enabled: old?.voice_enabled ?? defaults.voice_enabled,
         volume: old?.volume ?? 0,
         play_mode: old?.play_mode ?? 'order',
+        mode_before_ai: old?.mode_before_ai ?? '',
         last_selected_at: old?.last_selected_at ?? 0,
       })
     }
@@ -522,6 +534,11 @@ class MiotService implements MiotDeviceController {
     }
   }
 
+  /**
+   * 内部提问只认发问之后产生、含标记且未消费过的新对话记录（水位线防止重试复用旧回答）。
+   * 播放回执类回答（官方点播应答）不算真实回答，先继续等一小段宽限时间，
+   * 仍无有效回答时把它交回上层决定重试或兜底。
+   */
   private async askSpeaker(
     accountId: string,
     deviceId: string,
@@ -532,6 +549,7 @@ class MiotService implements MiotDeviceController {
     silent: boolean,
     lockWaitMs: number,
     timeoutMessage: string,
+    validate?: (answer: string) => boolean,
   ): Promise<string> {
     const key = getDeviceKey(accountId, deviceId)
     const release = await this.acquireAiLock(key, lockWaitMs)
@@ -546,10 +564,14 @@ class MiotService implements MiotDeviceController {
       const client = await this.getClient(accountId)
       if (!client) throw new Error('小爱客户端未初始化，请重新登录')
 
+      const watermarkKey = `${key}|${marker}`
       const startedAt = Date.now()
       await cloud.executeTextDirective(device.miot_did, prompt, silent)
 
+      let lastAnswer = ''
+      let lastNoiseAt = 0
       while (Date.now() - startedAt < timeoutMs) {
+        if (lastNoiseAt && Date.now() - lastNoiseAt >= AI_NOISE_GRACE_MS) break
         await new Promise(resolve => setTimeout(resolve, pollMs))
         let messages: Awaited<ReturnType<MinaHTTPClient['getLatestAskFromXiaoai']>> = null
         try {
@@ -557,19 +579,82 @@ class MiotService implements MiotDeviceController {
         } catch (err: any) {
           miotLog.warn(`[MIoT] AI 读取对话失败: ${err?.message || err}`)
         }
-        if (!messages || messages.length === 0) continue
-        const hit = messages
-          .filter(message => message.timestamp_ms >= startedAt - 5000 &&
-            String(message.response?.answer?.[0]?.question || '').includes(marker))
-          .sort((a, b) => a.timestamp_ms - b.timestamp_ms)
-          .pop()
-        const answer = String(hit?.response?.answer?.[0]?.content || '').trim()
-        if (answer) return answer
+        const since = Math.max(startedAt - AI_RECORD_SKEW_MS, this.askWatermarks.get(watermarkKey) || 0)
+        const item = selectLatestInternalAnswer(messages, marker, since)
+        if (!item) continue
+        this.askWatermarks.set(watermarkKey, item.timestamp)
+        if (!validate || validate(item.answer)) return item.answer
+        lastAnswer = item.answer
+        if (!isPlaybackNoiseAnswer(item.answer)) return item.answer
+        lastNoiseAt = Date.now()
+        miotLog.info(`[MIoT] ${marker} 收到播放回执，继续等待真实回答: ${item.answer.slice(0, 80)}`)
       }
+      if (lastAnswer) return lastAnswer
       throw new Error(timeoutMessage)
     } finally {
       release()
     }
+  }
+
+  /**
+   * 带重试的 AI 询问：首次额度由调用方预扣，每次重试再扣一次；
+   * 超时/异常重试，validate 判定回答不可用（如分类无法识别）同样重试。
+   * 全部尝试失败时抛出最后一次错误；只有回答不可用时返回最后一次回答，交给调用方兜底。
+   */
+  private async askSpeakerWithRetry(
+    accountId: string,
+    deviceId: string,
+    prompt: string,
+    marker: string,
+    timeoutMs: number,
+    pollMs: number,
+    lockWaitMs: number,
+    timeoutMessage: string,
+    retries: number,
+    validate?: (answer: string) => boolean,
+  ): Promise<string> {
+    const attempts = 1 + normalizeAiRetryCount(retries)
+    let lastAnswer = ''
+    let lastError: any = null
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      if (attempt > 1) {
+        const limit = this.store.getSettings().ai_daily_limit
+        const quota = this.store.bumpAiDaily(limit)
+        if (!quota.allowed) throw new Error(`AI 分析达到每日上限（${limit} 次），停止重试`)
+      }
+      let retryDelay = AI_RETRY_DELAY_MS
+      try {
+        const answer = await this.askSpeaker(
+          accountId,
+          deviceId,
+          prompt,
+          marker,
+          timeoutMs,
+          pollMs,
+          false,
+          lockWaitMs,
+          timeoutMessage,
+          validate,
+        )
+        lastAnswer = answer
+        lastError = null
+        if (!validate || validate(answer)) return answer
+        const noise = isPlaybackNoiseAnswer(answer)
+        if (noise) retryDelay = AI_RETRY_NOISE_DELAY_MS
+        miotLog.warn(`[MIoT] ${marker} 回答无法识别（第 ${attempt}/${attempts} 次${noise ? '，播放回执' : ''}）: ${answer.slice(0, 120)}`)
+      } catch (err: any) {
+        lastError = err
+        const message = String(err?.message || err)
+        // 额度/占用/登录/设备配置类问题重试也不会成功，直接交给上层
+        if (/每日上限|正在处理其他请求|登录|token|认证|授权|passToken|ssecurity|未初始化|账号不存在|401|403|unauthorized|forbidden|设备不存在|miotDID|硬件型号|重新同步设备/i.test(message)) {
+          throw err
+        }
+        miotLog.warn(`[MIoT] ${marker} 第 ${attempt}/${attempts} 次失败: ${message}`)
+      }
+      if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, retryDelay))
+    }
+    if (lastError) throw lastError
+    return lastAnswer
   }
 
   private async classifySongType(
@@ -599,16 +684,17 @@ class MiotService implements MiotDeviceController {
       note: `AI 分类请求：${song.name}${song.singer ? ` - ${song.singer}` : ''}`,
     })
 
-    const answer = await this.askSpeaker(
+    const answer = await this.askSpeakerWithRetry(
       accountId,
       deviceId,
       prompt,
       AI_CLASSIFY_MARKER,
-      AI_CLASSIFY_TIMEOUT_MS,
+      normalizeAiClassifyTimeoutSec(settings.ai_classify_timeout_sec) * 1000,
       AI_CLASSIFY_POLL_MS,
-      false,
       15000,
       'AI 分类超时，小爱没有返回类型',
+      normalizeAiRetryCount(settings.ai_retry_count),
+      value => !!parseSongType(value),
     )
     this.resetAiFailure(getDeviceKey(accountId, deviceId))
 
@@ -619,11 +705,10 @@ class MiotService implements MiotDeviceController {
         question: `AI 分类返回：${song.name}`,
         answer,
         command: 'ai_classify_result',
-        note: '回答无法识别，按“其他”处理并缓存',
+        note: '回答无法识别，本次按“其他”处理且不缓存',
         executed: false,
       })
-      this.store.setSongType(cacheKey, '其他')
-      return { type: '其他', cached: false }
+      return { type: AI_OTHER_TYPE, cached: false }
     }
     this.store.setSongType(cacheKey, type)
     miotLog.info(`[MIoT] AI 分类 "${song.name}" → ${type}`)
@@ -631,7 +716,7 @@ class MiotService implements MiotDeviceController {
       question: `AI 分类返回：${song.name}`,
       answer,
       command: 'ai_classify_result',
-      note: `类型 → ${type}（已缓存）`,
+      note: `类型 → ${type}（${type === AI_OTHER_TYPE ? '缓存 5 分钟' : '已缓存'}）`,
     })
     return { type, cached: false }
   }
@@ -672,16 +757,20 @@ class MiotService implements MiotDeviceController {
     })
 
     try {
-      const answer = await this.askSpeaker(
+      const answer = await this.askSpeakerWithRetry(
         accountId,
         deviceId,
         prompt,
         AI_INTENT_MARKER,
-        AI_INTENT_TIMEOUT_MS,
+        normalizeAiIntentTimeoutSec(settings.ai_intent_timeout_sec) * 1000,
         AI_INTENT_POLL_MS,
-        false,
         0,
         'AI 指令解析超时，小爱没有返回内容',
+        normalizeAiRetryCount(settings.ai_retry_count),
+        value => {
+          const parsed = parseIntentAnswer(value, commands)
+          return parsed.noIntent || !!parsed.intent
+        },
       )
       this.resetAiFailure(lockKey)
       const parsed = parseIntentAnswer(answer, commands)
@@ -720,17 +809,101 @@ class MiotService implements MiotDeviceController {
     }
   }
 
+  /**
+   * 点歌搜索不可靠时（多为语音识别错别字），借小爱把歌名纠正一次。
+   * 返回纠正后可重新搜索的名称；AI 关闭、无额度或纠正失败时返回 null。
+   */
+  async correctSongName(
+    accountId: string,
+    deviceId: string,
+    query: string,
+  ): Promise<string | null> {
+    const settings = this.store.getSettings()
+    if (!settings.ai_recommend_enabled) return null
+    const text = String(query || '').replace(/\s+/g, ' ').trim()
+    if (!text || text.length > 40) return null
+    const device = this.store.getDevice(accountId, deviceId)
+    if (!device) return null
+
+    const lockKey = getDeviceKey(accountId, deviceId)
+    if (this.aiLocks.has(lockKey)) {
+      miotLog.info(`[MIoT] AI 正忙，跳过歌名纠正 device=${device.name} query="${text}"`)
+      return null
+    }
+
+    const limit = settings.ai_daily_limit
+    const quota = this.store.bumpAiDaily(limit)
+    if (!quota.allowed) {
+      miotLog.warn(`[MIoT] AI 歌名纠正达到每日上限（${limit} 次），跳过`)
+      return null
+    }
+
+    const prompt = buildCorrectionPrompt(text)
+    this.recordAiLog(accountId, deviceId, {
+      question: `AI 歌名纠正请求：${text}`,
+      answer: prompt,
+      answer_label: '发送文本',
+      command: 'ai_correct_request',
+      note: 'AI 歌名纠正请求',
+    })
+
+    try {
+      const answer = await this.askSpeakerWithRetry(
+        accountId,
+        deviceId,
+        prompt,
+        AI_CORRECT_MARKER,
+        normalizeAiIntentTimeoutSec(settings.ai_intent_timeout_sec) * 1000,
+        AI_INTENT_POLL_MS,
+        0,
+        'AI 歌名纠正超时，小爱没有返回内容',
+        normalizeAiRetryCount(settings.ai_retry_count),
+        value => !!parseCorrectedName(value),
+      )
+      this.resetAiFailure(lockKey)
+      const corrected = parseCorrectedName(answer)
+      if (!corrected) {
+        this.recordAiLog(accountId, deviceId, {
+          question: `AI 歌名纠正返回：${text}`,
+          answer,
+          command: 'ai_correct_result',
+          note: '未纠正出可用的歌名',
+          executed: false,
+        })
+        return null
+      }
+      miotLog.info(`[MIoT] AI 歌名纠正 "${text}" → "${corrected}"`)
+      this.recordAiLog(accountId, deviceId, {
+        question: `AI 歌名纠正返回：${text}`,
+        answer,
+        command: 'ai_correct_result',
+        note: `歌名纠正 → ${corrected}`,
+      })
+      return corrected
+    } catch (err: any) {
+      const outcome = await this.handleAiFailure(
+        accountId,
+        deviceId,
+        err,
+        this.getPlayer(accountId, deviceId),
+        'correct',
+      )
+      miotLog.warn(`[MIoT] AI 歌名纠正失败: ${err?.message || err}${outcome.note ? `（${outcome.note}）` : ''}`)
+      return null
+    }
+  }
+
   private async handleAiFailure(
     accountId: string,
     deviceId: string,
     error: any,
     player: MiotPlayer | null,
-    source: 'recommend' | 'intent' = 'recommend',
+    source: 'recommend' | 'intent' | 'correct' = 'recommend',
   ): Promise<{ disabled: boolean; note: string }> {
     const device = this.store.getDevice(accountId, deviceId)
     const key = getDeviceKey(accountId, deviceId)
     const message = String(error?.message || error || '未知错误')
-    const sourceLabel = source === 'intent' ? '意图解析' : '自动推歌'
+    const sourceLabel = source === 'intent' ? '意图解析' : source === 'correct' ? '歌名纠正' : '自动推歌'
 
     if (/每日上限|正在处理其他请求/.test(message)) {
       miotLog.warn(`[MIoT] AI ${sourceLabel}跳过: ${message}`)
@@ -746,7 +919,9 @@ class MiotService implements MiotDeviceController {
       if (!failure.disabled) {
         miotLog.warn(`[MIoT] AI ${sourceLabel}暂时未响应（${failure.count}/${failure.threshold}），保持开启: ${message}`)
         this.recordAiLog(accountId, deviceId, {
-          question: source === 'intent' ? 'AI 意图解析暂时未响应' : 'AI 推荐暂时未响应',
+          question: source === 'intent'
+            ? 'AI 意图解析暂时未响应'
+            : source === 'correct' ? 'AI 歌名纠正暂时未响应' : 'AI 推荐暂时未响应',
           answer: message,
           answer_label: '错误信息',
           command: 'ai_retry',
@@ -769,11 +944,11 @@ class MiotService implements MiotDeviceController {
     deviceId: string,
     message: string,
     player: MiotPlayer | null,
-    source: 'recommend' | 'intent',
+    source: 'recommend' | 'intent' | 'correct',
     deviceName: string,
     note: string,
   ): Promise<{ disabled: boolean; note: string }> {
-    const sourceLabel = source === 'intent' ? '意图解析' : '自动推歌'
+    const sourceLabel = source === 'intent' ? '意图解析' : source === 'correct' ? '歌名纠正' : '自动推歌'
     this.store.setAiError({
       message,
       at: Date.now(),
@@ -784,7 +959,9 @@ class MiotService implements MiotDeviceController {
     this.store.updateSettings({ ai_recommend_enabled: false })
     miotLog.warn(`[MIoT] AI ${sourceLabel}异常，已自动关闭: ${message}`)
     this.recordAiLog(accountId, deviceId, {
-      question: source === 'intent' ? 'AI 意图解析异常' : 'AI 推荐异常',
+      question: source === 'intent'
+        ? 'AI 意图解析异常'
+        : source === 'correct' ? 'AI 歌名纠正异常' : 'AI 推荐异常',
       answer: message,
       answer_label: '错误信息',
       command: 'ai_error',
@@ -817,7 +994,7 @@ class MiotService implements MiotDeviceController {
       try {
         const result = await this.classifySongType(accountId, deviceId, seed)
         if (result.type) type = result.type
-        if (!result.cached) miotLog.info(`[MIoT] AI 分类结果已缓存: "${seed.name}" → ${result.type}`)
+        if (result.cached) miotLog.info(`[MIoT] AI 分类命中缓存: "${seed.name}" → ${result.type}`)
       } catch (err: any) {
         await this.handleAiFailure(accountId, deviceId, err, player)
       } finally {
@@ -1083,6 +1260,8 @@ class MiotService implements MiotDeviceController {
       isInternalQuery: (question: string) => isAiInternalQuery(question),
       resolveIntent: (accountId: string, deviceId: string, query: string) =>
         this.resolveVoiceIntent(accountId, deviceId, query),
+      correctSongName: (accountId: string, deviceId: string, query: string) =>
+        this.correctSongName(accountId, deviceId, query),
       onMessage: (message: MiotVoiceMessage) => this.recordVoice(message),
     }
   }
@@ -1145,6 +1324,9 @@ class MiotService implements MiotDeviceController {
       deviceName: device?.name ?? '测试',
       resolveIntent: accountId && deviceId
         ? (text: string) => this.resolveVoiceIntent(accountId, deviceId, text)
+        : undefined,
+      correctSongName: accountId && deviceId
+        ? (text: string) => this.correctSongName(accountId, deviceId, text)
         : undefined,
     })
   }

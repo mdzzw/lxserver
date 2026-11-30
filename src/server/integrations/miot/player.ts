@@ -501,7 +501,6 @@ export class MiotPlayer {
       this.scheduleStatusPoll()
     }
     this.persist()
-    this.maybePrepareRecommendations()
     // 官方点歌晚到会用 REPLACE_ALL 顶掉落雪音源：只在指令明确成功时做取流确认
     if (result === 'ok') this.armTakeoverGuard(generation)
 
@@ -652,6 +651,8 @@ export class MiotPlayer {
     this.resetStreamFailureState()
     this.playReceiptUncertain = false
     this.playRecoveryAttempts = 0
+    // 类型判断只在设备确认真正起播后发起，避开官方点歌回执与播报应答
+    this.maybePrepareRecommendations()
   }
 
   private resetStreamFailureState(): void {
@@ -1144,6 +1145,30 @@ export class MiotPlayer {
     if (device) this.store.updateDevice(this.accountId, this.deviceId, { play_mode: this.mode })
     this.persist()
     return this.mode
+  }
+
+  /** 点歌触发 AI 同类续播前强制顺序播放，并记住切换前的模式 */
+  async forceOrderForRecommend(): Promise<void> {
+    await this.ensureLoaded()
+    if (this.mode === 'order') return
+    this.store.updateDevice(this.accountId, this.deviceId, { mode_before_ai: this.mode })
+    await this.setMode('order')
+  }
+
+  /** 切到歌单/榜单等其他播放源时恢复点歌前的模式；没有记录时返回 false */
+  async restoreModeBeforeAi(): Promise<boolean> {
+    await this.ensureLoaded()
+    const saved = this.store.getDevice(this.accountId, this.deviceId)?.mode_before_ai
+    if (!saved) return false
+    this.store.updateDevice(this.accountId, this.deviceId, { mode_before_ai: '' })
+    if (this.mode !== saved) await this.setMode(saved)
+    return true
+  }
+
+  /** 用户手动切换模式后丢弃点歌记忆，避免之后切歌单又被改回去 */
+  async clearModeBeforeAi(): Promise<void> {
+    await this.ensureLoaded()
+    this.store.updateDevice(this.accountId, this.deviceId, { mode_before_ai: '' })
   }
 
   async setVolume(volume: number): Promise<boolean> {

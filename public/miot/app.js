@@ -306,6 +306,9 @@
     $('setAiDailyLimit').value = settings.ai_daily_limit || 60
     $('setAiFailureThreshold').value = settings.ai_failure_threshold || 3
     $('setAiFailureWindow').value = settings.ai_failure_window_min || 10
+    $('setAiClassifyTimeout').value = settings.ai_classify_timeout_sec || 25
+    $('setAiIntentTimeout').value = settings.ai_intent_timeout_sec || 8
+    $('setAiRetryCount').value = settings.ai_retry_count ?? 1
     $('setAiIntentPrompt').value = settings.ai_intent_prompt || state.promptDefaults.intent || ''
     $('setAiClassifyPrompt').value = settings.ai_classify_prompt || state.promptDefaults.classify || ''
   }
@@ -329,6 +332,9 @@
       ai_daily_limit: Number($('setAiDailyLimit').value) || 60,
       ai_failure_threshold: Number($('setAiFailureThreshold').value) || 3,
       ai_failure_window_min: Number($('setAiFailureWindow').value) || 10,
+      ai_classify_timeout_sec: Number($('setAiClassifyTimeout').value) || 25,
+      ai_intent_timeout_sec: Number($('setAiIntentTimeout').value) || 8,
+      ai_retry_count: Number($('setAiRetryCount').value) || 0,
       ai_intent_prompt: customPrompt('setAiIntentPrompt', state.promptDefaults.intent),
       ai_classify_prompt: customPrompt('setAiClassifyPrompt', state.promptDefaults.classify),
     }
@@ -1097,6 +1103,8 @@
     ai_classify_result: 'AI 分类返回',
     ai_intent_request: 'AI 指令解析请求',
     ai_intent_result: 'AI 指令解析返回',
+    ai_correct_request: 'AI 歌名纠正请求',
+    ai_correct_result: 'AI 歌名纠正返回',
     ai_retry: 'AI 暂时未响应',
     ai_recommend: 'AI 同类推荐',
     ai_error: 'AI 异常',
@@ -1117,6 +1125,8 @@
         else if (message.command === 'ai_classify_result') status = '已返回'
         else if (message.command === 'ai_intent_request') status = '已发送'
         else if (message.command === 'ai_intent_result') status = message.executed ? '已执行' : '未执行'
+        else if (message.command === 'ai_correct_request') status = '已发送'
+        else if (message.command === 'ai_correct_result') status = message.executed ? '已纠正' : '未纠正'
         else if (message.command === 'ai_retry') status = '保持开启'
         else if (message.command === 'ai_recommend') status = message.executed ? '已生成' : '无结果'
         else if (message.command === 'ai_error') status = '失败'

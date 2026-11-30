@@ -177,6 +177,18 @@
               <label for="setAiFailureWindow">失败统计窗口（分钟）</label>
               <input id="setAiFailureWindow" type="number" min="1" max="60" step="1" value="10">
             </div>
+            <div class="field">
+              <label for="setAiClassifyTimeout">分类等待超时（秒）</label>
+              <input id="setAiClassifyTimeout" type="number" min="5" max="60" step="1" value="25">
+            </div>
+            <div class="field">
+              <label for="setAiIntentTimeout">意图解析超时（秒）</label>
+              <input id="setAiIntentTimeout" type="number" min="2" max="30" step="1" value="8">
+            </div>
+            <div class="field">
+              <label for="setAiRetryCount">AI 重试次数（次）</label>
+              <input id="setAiRetryCount" type="number" min="0" max="5" step="1" value="1">
+            </div>
             <div class="field wide prompt-field">
               <div class="prompt-head">
                 <label for="setAiIntentPrompt">意图解析提示词</label>
@@ -194,7 +206,7 @@
               <div class="field-hint">占位符：<code>{song}</code> 歌名（含歌手），<code>{title}</code> 仅歌名，<code>{singer}</code> 歌手，<code>{types}</code> 可选歌曲类型。缺少歌曲信息或类型时会自动补上。</div>
             </div>
             <div class="field wide hint-text">
-              AI分析：一个开关同时控制“自动推歌”和“语音意图解析”。点播单曲时，首次遇到新歌会让小爱判断类型并续播同类；规则口令没命中、且原话与歌曲或播放器相关时，才会把原话按下方“语音”口令表解析成播放口令。天气、新闻、聊天、家电控制等与歌曲无关的话术会在本地直接过滤，不会调用 AI、不消耗额度。内置小爱的音箱可直接使用，其他音箱可先用下方“语音测试”自测。偶发未响应或超时会保持开关开启并累计次数，只在统计窗口内连续达到阈值时才自动关闭；登录或 Token 失效会立即关闭。自动推歌与意图解析共用上面的每日额度（默认 60 次，可调 1–200）。两个提示词留空即用内置默认，修改后点保存立即生效，无需发版。
+              AI分析：一个开关同时控制“自动推歌”和“语音意图解析”。点播单曲并确认音箱真正起播后，首次遇到新歌才会让小爱判断类型并续播同类；规则口令没命中、且原话与歌曲或播放器相关时，才会把原话按下方“语音”口令表解析成播放口令。点歌搜索结果与原话对不上（多为语音识别错别字）时，会先用一次“歌名纠正”让小爱给出更可能的歌名再重搜，仍不可靠就播报没找到，不会硬播错歌。天气、新闻、聊天、家电控制等与歌曲无关的话术会在本地直接过滤，不会调用 AI、不消耗额度。内置小爱的音箱可直接使用，其他音箱可先用下方“语音测试”自测。偶发未响应或超时会保持开关开启并累计次数，只在统计窗口内连续达到阈值时才自动关闭；登录或 Token 失效会立即关闭。自动推歌、意图解析与歌名纠正共用上面的每日额度（默认 60 次，可调 1–200）。分类等待超时与意图解析超时可按需调整（默认 25 秒 / 8 秒，调大后等待小爱回答更久）；超时或回答无法识别时会按“AI 重试次数”自动重试（默认 1 次，0 为不重试，每次重试都会再消耗 1 次每日额度）。两个提示词留空即用内置默认，修改后点保存立即生效，无需发版。
             </div>
             <div class="field wide">
               <div class="row">

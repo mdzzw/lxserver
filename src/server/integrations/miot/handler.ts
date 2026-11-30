@@ -211,10 +211,12 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse, pathna
     const body = await readJsonBody(req)
     const player = playerFor(body.accountId, body.deviceId)
     if (Array.isArray(body.songs) && body.songs.length > 0) {
+      await player.restoreModeBeforeAi()
       const ok = await player.playSongs(body.songs, String(body.name || '手动播放'), { announce: false })
       await replyPlayer(res, player, ok)
       return
     }
+    await player.restoreModeBeforeAi()
     const listId = requireString(body.listId, 'listId')
     const ok = await player.playPlaylist(listId, { announce: false })
     await replyPlayer(res, player, ok)
@@ -268,6 +270,7 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse, pathna
         break
       case 'mode':
         extra.mode = await player.setMode(body.value)
+        await player.clearModeBeforeAi()
         ok = true
         break
       case 'favorite':

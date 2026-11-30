@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { normalizeAiFailureThreshold, normalizeAiFailureWindow } from '../src/server/integrations/miot/aiConstants'
+import {
+  getAiTypeCacheTtlMs,
+  normalizeAiClassifyTimeoutSec,
+  normalizeAiFailureThreshold,
+  normalizeAiFailureWindow,
+  normalizeAiIntentTimeoutSec,
+  normalizeAiRetryCount,
+} from '../src/server/integrations/miot/aiConstants'
 import { buildIntentPrompt, parseIntentAnswer, sanitizeIntentQuery, shouldAnalyzeIntent } from '../src/server/integrations/miot/aiIntent'
 import type { MiotVoiceCommand } from '../src/server/integrations/miot/types'
 import { getDefaultVoiceCommands } from '../src/server/integrations/miot/voiceDefaults'
@@ -72,4 +79,26 @@ test('failure settings are clamped', () => {
   assert.equal(normalizeAiFailureWindow(99), 60)
   assert.equal(normalizeAiFailureThreshold('bad'), 3)
   assert.equal(normalizeAiFailureWindow('bad'), 10)
+})
+
+test('ai timeouts are clamped', () => {
+  assert.equal(normalizeAiClassifyTimeoutSec(0), 5)
+  assert.equal(normalizeAiClassifyTimeoutSec(99), 60)
+  assert.equal(normalizeAiClassifyTimeoutSec('bad'), 25)
+  assert.equal(normalizeAiIntentTimeoutSec(0), 2)
+  assert.equal(normalizeAiIntentTimeoutSec(99), 30)
+  assert.equal(normalizeAiIntentTimeoutSec('bad'), 8)
+})
+
+test('“其他” uses a short cache ttl', () => {
+  assert.equal(getAiTypeCacheTtlMs('其他'), 5 * 60 * 1000)
+  assert.equal(getAiTypeCacheTtlMs('儿歌'), 30 * 24 * 3600 * 1000)
+})
+
+test('ai retry count is clamped', () => {
+  assert.equal(normalizeAiRetryCount(-1), 0)
+  assert.equal(normalizeAiRetryCount(0), 0)
+  assert.equal(normalizeAiRetryCount(9), 5)
+  assert.equal(normalizeAiRetryCount('bad'), 1)
+  assert.equal(normalizeAiRetryCount(2.7), 2)
 })

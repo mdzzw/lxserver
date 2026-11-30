@@ -40,6 +40,8 @@ export interface MiotDeviceConfig {
   voice_enabled: boolean
   volume: number
   play_mode: MiotPlayMode
+  /** 点歌触发 AI 同类推荐前记住的播放模式，切到歌单/榜单等时恢复 */
+  mode_before_ai?: MiotPlayMode | ''
   last_selected_at: number
 }
 
@@ -60,6 +62,9 @@ export interface MiotSettings {
   ai_daily_limit: number
   ai_failure_threshold: number
   ai_failure_window_min: number
+  ai_classify_timeout_sec: number
+  ai_intent_timeout_sec: number
+  ai_retry_count: number
   ai_intent_prompt: string
   ai_classify_prompt: string
 }

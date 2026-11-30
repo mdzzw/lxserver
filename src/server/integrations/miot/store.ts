@@ -1,13 +1,20 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  AI_CLASSIFY_TIMEOUT_DEFAULT_SEC,
   AI_DAILY_LIMIT_DEFAULT,
   AI_FAILURE_THRESHOLD_DEFAULT,
   AI_FAILURE_WINDOW_DEFAULT,
-  AI_TYPE_CACHE_TTL_MS,
+  AI_INTENT_TIMEOUT_DEFAULT_SEC,
+  AI_OTHER_TYPE,
+  AI_RETRY_DEFAULT,
+  getAiTypeCacheTtlMs,
+  normalizeAiClassifyTimeoutSec,
   normalizeAiDailyLimit,
   normalizeAiFailureThreshold,
   normalizeAiFailureWindow,
+  normalizeAiIntentTimeoutSec,
+  normalizeAiRetryCount,
 } from './aiConstants'
 import { getDefaultVoiceCommands, migrateVoiceCommands, VOICE_COMMAND_DEFAULTS_REV } from './voiceDefaults'
 import { miotLog } from './log'
@@ -44,12 +51,15 @@ export const defaultMiotSettings = (): MiotSettings => ({
   ai_daily_limit: AI_DAILY_LIMIT_DEFAULT,
   ai_failure_threshold: AI_FAILURE_THRESHOLD_DEFAULT,
   ai_failure_window_min: AI_FAILURE_WINDOW_DEFAULT,
+  ai_classify_timeout_sec: AI_CLASSIFY_TIMEOUT_DEFAULT_SEC,
+  ai_intent_timeout_sec: AI_INTENT_TIMEOUT_DEFAULT_SEC,
+  ai_retry_count: AI_RETRY_DEFAULT,
   ai_intent_prompt: '',
   ai_classify_prompt: '',
 })
 
 const defaultData = (): MiotStoreData => ({
-  version: 1,
+  version: 2,
   settings: defaultMiotSettings(),
   accounts: [],
   devices: [],
@@ -113,7 +123,7 @@ export class MiotStore {
       commandsMigrated = migration.changed
     }
     this.data = {
-      version: 1,
+      version: 2,
       settings: { ...base.settings, ...(raw?.settings || {}) },
       accounts: Array.isArray(raw?.accounts) ? raw!.accounts as MiotAccount[] : [],
       devices: Array.isArray(raw?.devices) ? (raw!.devices as MiotDeviceConfig[]).map(d => ({
@@ -122,6 +132,7 @@ export class MiotStore {
         voice_enabled: d.voice_enabled ?? true,
         volume: d.volume ?? 0,
         play_mode: normalizePlayMode(d.play_mode),
+        mode_before_ai: d.mode_before_ai ? normalizePlayMode(d.mode_before_ai) : '',
       })) : [],
       playback: raw?.playback && typeof raw.playback === 'object' ? raw.playback as MiotStoreData['playback'] : {},
       voice_commands: voiceCommands,
@@ -134,18 +145,32 @@ export class MiotStore {
         ? { date: raw.ai_daily.date, count: Math.max(0, Number(raw.ai_daily.count) || 0) }
         : { date: '', count: 0 },
     }
-    const cutoff = Date.now() - AI_TYPE_CACHE_TTL_MS
+    const savedVersion = Math.floor(Number(raw?.version)) || 1
+    let aiCacheMigrated = false
+    // v1 会把无法识别的回答长期缓存为“其他”，升级到 v2 时清理一次
+    if (savedVersion < 2) {
+      for (const [key, entry] of Object.entries(this.data.ai_types || {})) {
+        if (entry?.type === AI_OTHER_TYPE) {
+          delete this.data.ai_types![key]
+          aiCacheMigrated = true
+        }
+      }
+    }
+    const now = Date.now()
     for (const [key, entry] of Object.entries(this.data.ai_types || {})) {
-      if (!entry || typeof entry.type !== 'string' || Number(entry.at) < cutoff) delete this.data.ai_types![key]
+      if (!entry || typeof entry.type !== 'string' || Number(entry.at) < now - getAiTypeCacheTtlMs(entry.type)) delete this.data.ai_types![key]
     }
     this.data.settings.poll_interval_sec = Math.max(1, Math.min(30, Number(this.data.settings.poll_interval_sec) || 2))
     this.data.settings.quality = String(this.data.settings.quality || '320k')
     this.data.settings.ai_daily_limit = normalizeAiDailyLimit(this.data.settings.ai_daily_limit)
     this.data.settings.ai_failure_threshold = normalizeAiFailureThreshold(this.data.settings.ai_failure_threshold)
     this.data.settings.ai_failure_window_min = normalizeAiFailureWindow(this.data.settings.ai_failure_window_min)
+    this.data.settings.ai_classify_timeout_sec = normalizeAiClassifyTimeoutSec(this.data.settings.ai_classify_timeout_sec)
+    this.data.settings.ai_intent_timeout_sec = normalizeAiIntentTimeoutSec(this.data.settings.ai_intent_timeout_sec)
+    this.data.settings.ai_retry_count = normalizeAiRetryCount(this.data.settings.ai_retry_count)
     this.data.settings.ai_intent_prompt = normalizePromptTemplate(this.data.settings.ai_intent_prompt)
     this.data.settings.ai_classify_prompt = normalizePromptTemplate(this.data.settings.ai_classify_prompt)
-    if (commandsMigrated) this.save()
+    if (commandsMigrated || aiCacheMigrated) this.save()
     return this.data
   }
 
@@ -226,6 +251,9 @@ export class MiotStore {
     if (patch.ai_daily_limit !== undefined) settings.ai_daily_limit = normalizeAiDailyLimit(patch.ai_daily_limit)
     if (patch.ai_failure_threshold !== undefined) settings.ai_failure_threshold = normalizeAiFailureThreshold(patch.ai_failure_threshold)
     if (patch.ai_failure_window_min !== undefined) settings.ai_failure_window_min = normalizeAiFailureWindow(patch.ai_failure_window_min)
+    if (patch.ai_classify_timeout_sec !== undefined) settings.ai_classify_timeout_sec = normalizeAiClassifyTimeoutSec(patch.ai_classify_timeout_sec)
+    if (patch.ai_intent_timeout_sec !== undefined) settings.ai_intent_timeout_sec = normalizeAiIntentTimeoutSec(patch.ai_intent_timeout_sec)
+    if (patch.ai_retry_count !== undefined) settings.ai_retry_count = normalizeAiRetryCount(patch.ai_retry_count)
     if (patch.ai_intent_prompt !== undefined) settings.ai_intent_prompt = normalizePromptTemplate(patch.ai_intent_prompt)
     if (patch.ai_classify_prompt !== undefined) settings.ai_classify_prompt = normalizePromptTemplate(patch.ai_classify_prompt)
     if (patch.enabled !== undefined) settings.enabled = !!patch.enabled
@@ -281,6 +309,7 @@ export class MiotStore {
     if (!device) return undefined
     Object.assign(device, patch)
     if (patch.play_mode) device.play_mode = normalizePlayMode(patch.play_mode)
+    if (patch.mode_before_ai !== undefined) device.mode_before_ai = patch.mode_before_ai ? normalizePlayMode(patch.mode_before_ai) : ''
     this.save()
     return device
   }
@@ -346,7 +375,8 @@ export class MiotStore {
   getSongType(cacheKey: string): string {
     const entry = this.get().ai_types?.[cacheKey]
     if (!entry) return ''
-    if (entry.at < Date.now() - AI_TYPE_CACHE_TTL_MS) {
+    const ttl = getAiTypeCacheTtlMs(entry.type)
+    if (entry.at < Date.now() - ttl) {
       delete this.get().ai_types![cacheKey]
       this.save()
       return ''
