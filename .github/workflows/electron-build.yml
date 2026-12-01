@@ -14,8 +14,6 @@ jobs:
         include:
           - os: windows-latest
             platform: win
-          - os: macos-latest
-            platform: mac
           - os: ubuntu-latest
             platform: linux
 
@@ -101,21 +99,6 @@ jobs:
         with:
           name: lxserver-win-arm64-Portable
           path: dist-electron/*arm64 Portable.exe
-
-      # ── Mac 独立上传 ─────────────────────────────────────────────
-      - name: Mac x64 DMG
-        if: matrix.platform == 'mac'
-        uses: actions/upload-artifact@v4
-        with:
-          name: lxserver-mac-x64-dmg
-          path: dist-electron/*x64.dmg
-
-      - name: Mac arm64 DMG
-        if: matrix.platform == 'mac'
-        uses: actions/upload-artifact@v4
-        with:
-          name: lxserver-mac-arm64-dmg
-          path: dist-electron/*arm64.dmg
 
       # ── Linux 独立上传 ──────────────────────────────────────────
       - name: Linux amd64 AppImage
