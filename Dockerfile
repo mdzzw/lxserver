@@ -27,12 +27,21 @@ COPY config.example.js index.js ./
 RUN npm run build
 
 # ---------- 生产依赖 ----------
-FROM ${NODE_IMAGE} AS deps
+# 在构建机平台原生 npm ci，按 TARGETARCH 安装目标架构的 musl 预编译包；
+# 若放在目标平台执行，arm64 会在 QEMU 模拟下 npm ci 数小时直至超时。
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS deps
 ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG TARGETARCH
 WORKDIR /deps
 RUN npm config set registry "$NPM_REGISTRY"
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+RUN case "$TARGETARCH" in \
+      amd64) NPM_CPU=x64 ;; \
+      arm64) NPM_CPU=arm64 ;; \
+      *) echo "unsupported arch: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
+      --os=linux --cpu="$NPM_CPU" --libc=musl
 
 # ---------- 运行镜像 ----------
 FROM ${NODE_IMAGE} AS final
