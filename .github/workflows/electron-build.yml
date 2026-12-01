@@ -12,8 +12,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            platform: win
           - os: ubuntu-latest
             platform: linux
 
@@ -56,49 +54,6 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
           ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
           ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
-
-      # ── Windows 独立上传 ──────────────────────────────────────────
-      - name: Win x64 Setup
-        if: matrix.platform == 'win'
-        uses: actions/upload-artifact@v4
-        with:
-          name: lxserver-win-x64-Setup
-          path: dist-electron/*x64 Setup.exe
-
-      - name: Win x86 Setup
-        if: matrix.platform == 'win'
-        uses: actions/upload-artifact@v4
-        with:
-          name: lxserver-win-x86-Setup
-          path: dist-electron/*ia32 Setup.exe
-
-      - name: Win arm64 Setup
-        if: matrix.platform == 'win'
-        uses: actions/upload-artifact@v4
-        with:
-          name: lxserver-win-arm64-Setup
-          path: dist-electron/*arm64 Setup.exe
-
-      - name: Win x64 Portable
-        if: matrix.platform == 'win'
-        uses: actions/upload-artifact@v4
-        with:
-          name: lxserver-win-x64-Portable
-          path: dist-electron/*x64 Portable.exe
-
-      - name: Win x86 Portable
-        if: matrix.platform == 'win'
-        uses: actions/upload-artifact@v4
-        with:
-          name: lxserver-win-x86-Portable
-          path: dist-electron/*ia32 Portable.exe
-
-      - name: Win arm64 Portable
-        if: matrix.platform == 'win'
-        uses: actions/upload-artifact@v4
-        with:
-          name: lxserver-win-arm64-Portable
-          path: dist-electron/*arm64 Portable.exe
 
       # ── Linux 独立上传 ──────────────────────────────────────────
       - name: Linux amd64 AppImage
