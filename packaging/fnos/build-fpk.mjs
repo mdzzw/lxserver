@@ -3,7 +3,7 @@
  * Build the fnOS (飞牛) installable package for lxserver.
  *
  * Usage:
- *   node packaging/fnos/build-fpk.mjs [--skip-build] [--refresh-deps] [--skip-fpcalc]
+ *   node packaging/fnos/build-fpk.mjs [--arch x86|arm64] [--skip-build] [--refresh-deps] [--skip-fpcalc]
  *
  * The resulting .fpk is written to packaging/fnos/dist/.
  */
@@ -20,14 +20,50 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(here, '..', '..')
 const stageRoot = path.join(here, '.stage')
 const pkgDir = path.join(stageRoot, 'lxserver')
-const depsDir = path.join(here, '.deps')
 const distDir = path.join(here, 'dist')
 const args = new Set(process.argv.slice(2))
+
+const readArg = (name) => {
+  const argv = process.argv.slice(2)
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === name) return argv[i + 1] ?? ''
+    if (argv[i].startsWith(`${name}=`)) return argv[i].slice(name.length + 1)
+  }
+  return null
+}
 
 const appName = 'lxserver'
 const pkgJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'))
 const version = pkgJson.version
-const fpkArch = 'x86'
+const targetArch = readArg('--arch') || 'x86'
+
+// fnpack takes the platform solely from the staged manifest; fnOS calls the
+// arm64 platform "arm" and matches packages to devices by this field.
+const archProfiles = {
+  x86: {
+    npmCpu: 'x64',
+    fpcalcTarget: 'fpcalc-linux-x64',
+    fpcalcArchivePart: 'linux-x86_64.tar.gz',
+    sharpPkg: '@img/sharp-linux-x64',
+    sharpLibPkg: '@img/sharp-libvips-linux-x64',
+    musicTagPkg: 'music-tag-native-linux-x64-gnu',
+    bufferutilPrefix: 'linux-x64',
+    manifestPlatform: 'x86',
+  },
+  arm64: {
+    npmCpu: 'arm64',
+    fpcalcTarget: 'fpcalc-linux-arm64',
+    fpcalcArchivePart: 'linux-arm64.tar.gz',
+    sharpPkg: '@img/sharp-linux-arm64',
+    sharpLibPkg: '@img/sharp-libvips-linux-arm64',
+    musicTagPkg: 'music-tag-native-linux-arm64-gnu',
+    bufferutilPrefix: 'linux-arm64',
+    manifestPlatform: 'arm',
+  },
+}
+const profile = archProfiles[targetArch]
+
+const depsDir = path.join(here, targetArch === 'x86' ? '.deps' : `.deps-${targetArch}`)
 
 const step = (msg) => console.log(`\n[fnos] ${msg}`)
 const fail = (msg) => { throw new Error(msg) }
@@ -100,13 +136,13 @@ function findFile(dir, name) {
 
 async function ensureFpcalc() {
   const binDir = path.join(repoRoot, 'public', 'music', 'bin')
-  const dest = path.join(binDir, 'fpcalc-linux-x64')
+  const dest = path.join(binDir, profile.fpcalcTarget)
   if (exists(dest)) {
-    console.log('     fpcalc-linux-x64 already present')
+    console.log(`     ${profile.fpcalcTarget} already present`)
     return
   }
   if (args.has('--skip-fpcalc')) {
-    console.warn('     WARN: fpcalc-linux-x64 missing, fingerprinting will be disabled')
+    console.warn(`     WARN: ${profile.fpcalcTarget} missing, fingerprinting will be disabled`)
     return
   }
 
@@ -116,7 +152,7 @@ async function ensureFpcalc() {
   const tag = /\/tag\/(v?[0-9.]+)$/.exec(latest.url)?.[1]
   if (!tag) fail(`cannot resolve chromaprint release from ${latest.url}`)
   const bare = tag.replace(/^v/, '')
-  const fileName = `chromaprint-fpcalc-${bare}-linux-x86_64.tar.gz`
+  const fileName = `chromaprint-fpcalc-${bare}-${profile.fpcalcArchivePart}`
   const url = `https://github.com/acoustid/chromaprint/releases/download/${tag}/${fileName}`
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fpcalc-'))
   const tmpArchive = path.join(tmpDir, fileName)
@@ -136,29 +172,29 @@ async function ensureFpcalc() {
 
   fs.rmSync(tmpArchive, { force: true })
   fs.rmSync(tmpDir, { recursive: true, force: true })
-  console.log('     fpcalc-linux-x64 ready')
+  console.log(`     ${profile.fpcalcTarget} ready`)
 }
 
 async function ensureLinuxDeps() {
   const marker = path.join(depsDir, 'node_modules', '.package-lock.json')
   if (args.has('--refresh-deps') || !exists(marker)) {
-    step('Installing linux-x64 production dependencies')
+    step(`Installing linux-${profile.npmCpu} production dependencies`)
     fs.rmSync(depsDir, { recursive: true, force: true })
     fs.mkdirSync(depsDir, { recursive: true })
     fs.copyFileSync(path.join(repoRoot, 'package.json'), path.join(depsDir, 'package.json'))
     fs.copyFileSync(path.join(repoRoot, 'package-lock.json'), path.join(depsDir, 'package-lock.json'))
     execSync(
-      'npm ci --omit=dev --ignore-scripts --no-audit --no-fund --os=linux --cpu=x64 --libc=glibc',
+      `npm ci --omit=dev --ignore-scripts --no-audit --no-fund --os=linux --cpu=${profile.npmCpu} --libc=glibc`,
       { cwd: depsDir, stdio: 'inherit' },
     )
   } else {
-    step('Reusing cached linux-x64 dependencies')
+    step(`Reusing cached linux-${profile.npmCpu} dependencies`)
   }
 
   const required = [
-    ['sharp native module', path.join(depsDir, 'node_modules/@img/sharp-linux-x64')],
-    ['sharp libvips', path.join(depsDir, 'node_modules/@img/sharp-libvips-linux-x64')],
-    ['music-tag native', path.join(depsDir, 'node_modules/music-tag-native-linux-x64-gnu')],
+    ['sharp native module', path.join(depsDir, 'node_modules', profile.sharpPkg)],
+    ['sharp libvips', path.join(depsDir, 'node_modules', profile.sharpLibPkg)],
+    ['music-tag native', path.join(depsDir, 'node_modules', profile.musicTagPkg)],
   ]
   for (const [label, dir] of required) {
     if (!exists(dir)) fail(`${label} missing (${dir}); run with --refresh-deps`)
@@ -176,9 +212,9 @@ function findElfFiles(dir, acc = []) {
 
 function validateLinuxBinaries(nodeModules) {
   const dirs = [
-    path.join(nodeModules, '@img/sharp-linux-x64'),
-    path.join(nodeModules, '@img/sharp-libvips-linux-x64'),
-    path.join(nodeModules, 'music-tag-native-linux-x64-gnu'),
+    path.join(nodeModules, profile.sharpPkg),
+    path.join(nodeModules, profile.sharpLibPkg),
+    path.join(nodeModules, profile.musicTagPkg),
   ]
   for (const dir of dirs) {
     const elfFiles = findElfFiles(dir)
@@ -189,8 +225,8 @@ function validateLinuxBinaries(nodeModules) {
   }
   const bufferutil = path.join(nodeModules, 'bufferutil', 'prebuilds')
   if (exists(bufferutil)) {
-    const linux = fs.readdirSync(bufferutil).filter((n) => n.startsWith('linux-x64'))
-    if (!linux.length) console.warn('[fnos] WARN: bufferutil has no linux-x64 prebuild (optional, ws falls back to JS)')
+    const linux = fs.readdirSync(bufferutil).filter((n) => n.startsWith(profile.bufferutilPrefix))
+    if (!linux.length) console.warn(`[fnos] WARN: bufferutil has no ${profile.bufferutilPrefix} prebuild (optional, ws falls back to JS)`)
   }
 }
 
@@ -258,7 +294,7 @@ function validatePackage() {
   const manifest = readManifest(path.join(pkgDir, 'manifest'))
   if (manifest.appname !== appName) fail(`manifest.appname must be ${appName}`)
   if (manifest.version !== version) fail(`manifest.version must be ${version}`)
-  if (manifest.platform !== fpkArch) fail(`manifest.platform must be ${fpkArch}`)
+  if (manifest.platform !== profile.manifestPlatform) fail(`manifest.platform must be ${profile.manifestPlatform}`)
   if (!manifest.install_dep_apps?.includes('nodejs_v22')) fail('manifest.install_dep_apps must include nodejs_v22')
   if (manifest.desktop_applaunchname !== `${appName}.main`) fail('manifest.desktop_applaunchname mismatch')
 
@@ -307,13 +343,14 @@ function runFnpack() {
   if (!produced.length) fail('fnpack did not produce an .fpk file')
 
   const source = produced.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0]
-  const target = path.join(distDir, `${appName}-${version}-${fpkArch}.fpk`)
+  const target = path.join(distDir, `${appName}-${version}-${targetArch}.fpk`)
   fs.rmSync(target, { force: true })
   fs.renameSync(source, target)
   return target
 }
 
 async function main() {
+  if (!profile) fail(`unsupported --arch ${targetArch}: use x86 or arm64`)
   if (!args.has('--skip-build')) {
     step('Building server and frontend assets')
     execSync('npm run build', { cwd: repoRoot, stdio: 'inherit' })
@@ -329,6 +366,11 @@ async function main() {
   for (const name of ['manifest', 'config', 'cmd', 'wizard']) {
     copyDir(path.join(here, name), path.join(pkgDir, name))
   }
+  const stagedManifest = path.join(pkgDir, 'manifest')
+  fs.writeFileSync(
+    stagedManifest,
+    fs.readFileSync(stagedManifest, 'utf8').replace(/^platform=.*$/m, `platform=${profile.manifestPlatform}`),
+  )
   copyDir(path.join(here, 'app'), path.join(pkgDir, 'app'))
 
   const appPieces = ['index.js', 'package.json']
@@ -345,8 +387,16 @@ async function main() {
     if (!exists(src)) fail(`missing build artifact: ${name}`)
     copyDir(src, path.join(pkgDir, 'app', name))
   }
-  // The fnOS package only needs the linux helper binary.
-  fs.rmSync(path.join(pkgDir, 'app', 'public', 'music', 'bin', 'fpcalc.exe'), { force: true })
+  // The package only needs the helper binary for its own architecture.
+  const stagedBinDir = path.join(pkgDir, 'app', 'public', 'music', 'bin')
+  if (exists(stagedBinDir)) {
+    for (const name of fs.readdirSync(stagedBinDir)) {
+      if (name.startsWith('fpcalc') && name !== profile.fpcalcTarget) {
+        fs.rmSync(path.join(stagedBinDir, name), { force: true })
+      }
+    }
+    if (!exists(path.join(stagedBinDir, profile.fpcalcTarget))) fail(`missing ${profile.fpcalcTarget} in package`)
+  }
 
   copyDir(path.join(depsDir, 'node_modules'), path.join(pkgDir, 'app', 'node_modules'))
 

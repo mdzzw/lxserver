@@ -87,11 +87,16 @@ fs.writeFileSync(file, "module.exports = " + JSON.stringify(config, null, 2) + "
 }
 
 ensure_fpcalc() {
-  local bundled="${APP_DIR}/public/music/bin/fpcalc-linux-x64"
   local target="${VAR_DIR}/bin/fpcalc"
   if [ -x "$target" ]; then
     return 0
   fi
+  local bundled
+  case "$(uname -m 2>/dev/null)" in
+    aarch64|arm64) bundled="${APP_DIR}/public/music/bin/fpcalc-linux-arm64" ;;
+    armv7l|armv6l|arm) bundled="${APP_DIR}/public/music/bin/fpcalc-linux-arm" ;;
+    *) bundled="${APP_DIR}/public/music/bin/fpcalc-linux-x64" ;;
+  esac
   if [ -f "$bundled" ]; then
     cp -f "$bundled" "$target" 2>> "$LOG_FILE" && chmod +x "$target" 2>/dev/null || true
   fi

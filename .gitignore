@@ -104,7 +104,7 @@ dist-electron/
 
 # fnOS packaging staging and build artifacts
 /packaging/fnos/.stage/
-/packaging/fnos/.deps/
+/packaging/fnos/.deps*/
 /packaging/fnos/.tools/
 /packaging/fnos/dist/
 /packaging/fnos/*.fpk
