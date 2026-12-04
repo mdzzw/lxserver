@@ -9,7 +9,8 @@ export const buildCorrectionPrompt = (query: string): string => {
     .replace(/[“”"`]/g, '')
     .trim()
     .slice(0, 40)
-  return `${AI_CORRECT_MARKER}：用户的语音被识别成了歌名"${text}"，可能有错别字。`
+  // play_song 与 play_artist 共用这段纠正逻辑，说法要同时覆盖歌名和歌手名
+  return `${AI_CORRECT_MARKER}：用户的语音被识别成了「${text}」，可能是歌名或歌手名，有错别字。`
     + '请判断最可能的真实歌曲（或歌手），只回复一行：歌名 - 歌手（歌手不确定可省略）；无法判断时只回复：未知。不要解释。'
 }
 
@@ -26,6 +27,7 @@ export const parseCorrectedName = (answer: string): string | null => {
     .replace(/^(歌名|歌曲|曲名|名字)\s*[：:]\s*/, '')
     .replace(/^[“"']+/, '')
     .replace(/[”"']+$/, '')
+    .replace(/\s*[-–—]\s*$/, '')
     .replace(/[。.!！?？,，]+$/, '')
     .trim()
   if (!name || Array.from(name).length > 40) return null
@@ -33,13 +35,13 @@ export const parseCorrectedName = (answer: string): string | null => {
   return name
 }
 
-/** 纠正结果可能带“ - 歌手”后缀：先按整体搜索，再退化到只搜歌名 */
+/** 纠正结果可能带“ - 歌手”后缀：先搜纯歌名，再退化到带歌手的整体 */
 export const correctedSearchTerms = (corrected: string): string[] => {
   const text = String(corrected || '').trim()
   if (!text) return []
-  const terms = [text]
   const [name] = text.split(/\s+[-–—]\s+/)
   const trimmed = (name || '').trim()
-  if (trimmed && trimmed !== text) terms.push(trimmed)
-  return terms
+  // 带「 - 歌手」的整体在各平台搜索基本搜不到，放前面只会白跑一次
+  if (trimmed && trimmed !== text) return [trimmed, text]
+  return [text]
 }

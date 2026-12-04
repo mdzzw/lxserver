@@ -30,6 +30,7 @@ const COMMAND_PRIORITY: Record<string, number> = {
   'sleep_timer': 7,
   'cancel_sleep_timer': 7,
   'query_sleep_timer': 7,
+  'query_song_info': 7,
   'resume': 8,
   'stop': 8,
 }
@@ -47,7 +48,7 @@ const VOLUME_SETTLE_MS = 800
 const AI_LIST_BATCH = 20
 
 /** 这些口令不改变播放内容，语音唤醒打断流播放后需要恢复 */
-const RESUME_AFTER_COMMANDS = new Set(['set_volume', 'favorite', 'favorite_to', 'dislike_song', 'dislike_artist', 'dislike_album', 'sleep_timer', 'cancel_sleep_timer', 'query_sleep_timer'])
+const RESUME_AFTER_COMMANDS = new Set(['set_volume', 'favorite', 'favorite_to', 'dislike_song', 'dislike_artist', 'dislike_album', 'sleep_timer', 'cancel_sleep_timer', 'query_sleep_timer', 'query_song_info'])
 /** 会更换播放内容、可能与小爱官方音乐路线抢占设备的命令 */
 const PLAY_CONTENT_COMMANDS = new Set(['play_playlist', 'play_chart', 'play_artist', 'play_song', 'play_index', 'play_random', 'play_hot'])
 /** 应答出现这些措辞说明小爱官方路线也在播放，需要延长取流守护 */
@@ -408,7 +409,8 @@ const executeCommand = async (
           if (corrected && corrected !== wanted) {
             for (const term of correctedSearchTerms(corrected)) {
               const retried = await searchSongs(term, username, 10)
-              if (!hasConfidentSongMatch(corrected, retried)) continue
+              // 用一个实际搜索词判定，避免带「- 歌手」的整体或尾部残留符号影响可信度计算
+              if (!hasConfidentSongMatch(term, retried)) continue
               songs = retried
               matchedQuery = term
               break
@@ -721,6 +723,21 @@ const executeCommand = async (
         const state = player.getSleepState()
         await player.announce(formatSleepRemaining(state))
         return { executed: true, note: formatSleepRemaining(state) }
+      }
+      case 'query_song_info': {
+        const song = await player.ensureCurrentSong()
+        if (!song) {
+          await player.announce('当前没有播放歌曲')
+          return { executed: false, note: '当前无播放歌曲' }
+        }
+        const singer = String(song.singer || '').trim()
+        const album = getSongAlbumName(song)
+        // 播报以「这首歌叫」开头、且不出现「播放」：歌名打头或带播放动词容易拉官方音源
+        const parts = [`这首歌叫 ${song.name}`]
+        if (singer) parts.push(`${singer} 演唱`)
+        if (album) parts.push(`出自专辑 ${album}`)
+        await player.announce(parts.join('，'))
+        return { executed: true, note: `${song.name} - ${singer || '未知歌手'} - ${album || '未知专辑'}` }
       }
       default:
         return { executed: false, note: `未知口令 ${type}` }

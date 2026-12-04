@@ -58,6 +58,8 @@ export interface MiotSettings {
   default_playlist_id: string
   keep_light: boolean
   announce_song: boolean
+  /** 播放前过滤不喜欢歌曲（与落雪一致：不进入队列，播到命中项时跳过） */
+  filter_disliked: boolean
   ai_recommend_enabled: boolean
   ai_daily_limit: number
   ai_failure_threshold: number
@@ -67,6 +69,17 @@ export interface MiotSettings {
   ai_retry_count: number
   ai_intent_prompt: string
   ai_classify_prompt: string
+  /** AI 提问来源：小爱音箱内置 AI / OpenAI 兼容接口 */
+  ai_provider: 'xiaoai' | 'openai'
+  ai_api_base_url: string
+  ai_api_key: string
+  ai_api_model: string
+  ai_api_temperature: number
+  ai_api_timeout_sec: number
+  /** 意图解析开关（与总开关叠加） */
+  ai_intent_enabled: boolean
+  /** 歌名纠正开关（与总开关叠加） */
+  ai_correct_enabled: boolean
 }
 
 export interface MiotAiError {
@@ -88,6 +101,11 @@ export interface MiotAiState {
   cachedTypes: number
   dailyCount: number
   dailyLimit: number
+  provider: 'xiaoai' | 'openai'
+  providerLabel: string
+  model: string
+  intentEnabled: boolean
+  correctEnabled: boolean
 }
 
 export interface PersistedPlayback {

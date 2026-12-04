@@ -122,3 +122,78 @@ test('song dislike records name with singer and skips after marking', async () =
   const after = getUserSpace('tester').dislikeManage.dislikeDataManage.dislikeRules.dislikeList
   assert.equal(after.some(item => item.name === '晴天'), false)
 })
+
+// —— 播放前过滤：与落雪一致，命中不喜欢规则的歌曲不进入播放队列 ——
+
+test('小爱播放队列按歌名 + 歌手过滤不喜欢歌曲', async () => {
+  const { getUserSpace } = await import('../src/user')
+  const { invalidateDislikeCache } = await import('../src/server/utils/dislikeCache')
+  const { loadMiotDislikeFilter } = await import('../src/server/integrations/miot/dislikeFilter')
+  await getUserSpace('tester').dislikeManage.dislikeDataManage.addDislikeInfo([
+    { name: '晴天', singer: '周杰伦', source: 'wy' } as any,
+  ])
+  invalidateDislikeCache('tester')
+
+  const filter = await loadMiotDislikeFilter('tester')
+  assert.ok(filter, '有规则时应返回过滤器')
+  // 歌名 + 歌手都对上才命中
+  assert.equal(filter!.isDisliked({ name: '晴天', singer: '周杰伦', source: 'wy' }), true)
+  // 歌名相同、歌手不同不命中
+  assert.equal(filter!.isDisliked({ name: '晴天', singer: '孙燕姿', source: 'wy' }), false)
+  // 平台隔离（crossSource 默认关闭）
+  assert.equal(filter!.isDisliked({ name: '晴天', singer: '周杰伦', source: 'tx' }), false)
+  // 歌名去版本后缀归一化
+  assert.equal(filter!.isDisliked({ name: '晴天 (Live)', singer: '周杰伦', source: 'wy' }), true)
+  // 合唱歌曲任一歌手命中即算（duetMode=any）
+  assert.equal(filter!.isDisliked({ name: '晴天', singer: '周杰伦、袁咏琳', source: 'wy' }), true)
+
+  const kept = filter!.filter([
+    { id: '1', name: '晴天', singer: '周杰伦', source: 'wy' },
+    { id: '2', name: '稻香', singer: '周杰伦', source: 'wy' },
+    { id: '3', name: '晴天', singer: '孙燕姿', source: 'wy' },
+  ])
+  assert.deepEqual(kept.map(song => song.id), ['2', '3'])
+})
+
+test('纯歌名规则默认不单独命中，关闭 requireSinger 后按歌名屏蔽', async () => {
+  const { getUserSpace } = await import('../src/user')
+  const { invalidateDislikeCache } = await import('../src/server/utils/dislikeCache')
+  const { loadMiotDislikeFilter } = await import('../src/server/integrations/miot/dislikeFilter')
+  await getUserSpace('tester').dislikeManage.dislikeDataManage.addDislikeInfo([
+    { name: '稻香', singer: '', source: 'wy' } as any,
+  ])
+  invalidateDislikeCache('tester')
+
+  let filter = await loadMiotDislikeFilter('tester')
+  assert.ok(filter)
+  // 默认 requireSinger=true：只记歌名不单独命中
+  assert.equal(filter!.isDisliked({ name: '稻香', singer: '任何歌手', source: 'wy' }), false)
+
+  ;(global as any).lx.config['subsonic.dislikeRequireSinger'] = false
+  invalidateDislikeCache('tester')
+  filter = await loadMiotDislikeFilter('tester')
+  assert.ok(filter)
+  assert.equal(filter!.isDisliked({ name: '稻香', singer: '任何歌手', source: 'wy' }), true)
+  ;(global as any).lx.config['subsonic.dislikeRequireSinger'] = true
+})
+
+test('小爱同样受歌手与专辑规则约束', async () => {
+  const { setArtistsDisliked, setAlbumDisliked } = await import('../src/server/integrations/miot/dislike')
+  const { loadMiotDislikeFilter } = await import('../src/server/integrations/miot/dislikeFilter')
+  const song = { name: '七里香', singer: '周杰伦', source: 'wy', albumName: '七里香', meta: { albumId: 'alb_1' } } as any
+  await setArtistsDisliked('tester', song, true)
+  await setAlbumDisliked('tester', song, true)
+
+  const filter = await loadMiotDislikeFilter('tester')
+  assert.ok(filter)
+  assert.equal(filter!.isDisliked({ name: '任意歌曲', singer: '周杰伦', source: 'wy' }), true)
+  // 专辑维度要求专辑名 + 专辑歌手同时对上
+  assert.equal(filter!.isDisliked({ name: '其他歌', singer: '周杰伦', source: 'wy', albumName: '七里香' }), true)
+  assert.equal(filter!.isDisliked({ name: '别的歌', singer: '别人', source: 'wy', albumName: '七里香' }), false)
+})
+
+test('没有不喜欢规则时返回 null，按不过滤处理', async () => {
+  ;(global as any).lx.config.users.push({ name: 'empty_user' })
+  const { loadMiotDislikeFilter } = await import('../src/server/integrations/miot/dislikeFilter')
+  assert.equal(await loadMiotDislikeFilter('empty_user'), null)
+})

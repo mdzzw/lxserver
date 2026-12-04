@@ -47,6 +47,7 @@ export const defaultMiotSettings = (): MiotSettings => ({
   default_playlist_id: 'default',
   keep_light: false,
   announce_song: false,
+  filter_disliked: true,
   ai_recommend_enabled: false,
   ai_daily_limit: AI_DAILY_LIMIT_DEFAULT,
   ai_failure_threshold: AI_FAILURE_THRESHOLD_DEFAULT,
@@ -56,6 +57,14 @@ export const defaultMiotSettings = (): MiotSettings => ({
   ai_retry_count: AI_RETRY_DEFAULT,
   ai_intent_prompt: '',
   ai_classify_prompt: '',
+  ai_provider: 'xiaoai',
+  ai_api_base_url: 'https://api.openai.com/v1',
+  ai_api_key: '',
+  ai_api_model: 'gpt-4o-mini',
+  ai_api_temperature: 0.2,
+  ai_api_timeout_sec: 15,
+  ai_intent_enabled: true,
+  ai_correct_enabled: true,
 })
 
 const defaultData = (): MiotStoreData => ({
@@ -247,6 +256,7 @@ export class MiotStore {
     if (patch.default_playlist_id !== undefined) settings.default_playlist_id = String(patch.default_playlist_id || 'default')
     if (patch.keep_light !== undefined) settings.keep_light = !!patch.keep_light
     if (patch.announce_song !== undefined) settings.announce_song = !!patch.announce_song
+    if (patch.filter_disliked !== undefined) settings.filter_disliked = !!patch.filter_disliked
     if (patch.ai_recommend_enabled !== undefined) settings.ai_recommend_enabled = !!patch.ai_recommend_enabled
     if (patch.ai_daily_limit !== undefined) settings.ai_daily_limit = normalizeAiDailyLimit(patch.ai_daily_limit)
     if (patch.ai_failure_threshold !== undefined) settings.ai_failure_threshold = normalizeAiFailureThreshold(patch.ai_failure_threshold)
@@ -256,6 +266,25 @@ export class MiotStore {
     if (patch.ai_retry_count !== undefined) settings.ai_retry_count = normalizeAiRetryCount(patch.ai_retry_count)
     if (patch.ai_intent_prompt !== undefined) settings.ai_intent_prompt = normalizePromptTemplate(patch.ai_intent_prompt)
     if (patch.ai_classify_prompt !== undefined) settings.ai_classify_prompt = normalizePromptTemplate(patch.ai_classify_prompt)
+    if (patch.ai_provider !== undefined) settings.ai_provider = patch.ai_provider === 'openai' ? 'openai' : 'xiaoai'
+    if (patch.ai_api_base_url !== undefined) settings.ai_api_base_url = String(patch.ai_api_base_url || '').trim()
+    if (patch.ai_api_key !== undefined) {
+      // 空串表示不修改，__clear__ 表示主动清空，避免前端脱敏占位把真实 key 覆盖掉
+      const key = String(patch.ai_api_key || '').trim()
+      if (key === '__clear__') settings.ai_api_key = ''
+      else if (key) settings.ai_api_key = key
+    }
+    if (patch.ai_api_model !== undefined) settings.ai_api_model = String(patch.ai_api_model || '').trim()
+    if (patch.ai_api_temperature !== undefined) {
+      const temperature = Number(patch.ai_api_temperature)
+      if (Number.isFinite(temperature)) settings.ai_api_temperature = Math.max(0, Math.min(2, temperature))
+    }
+    if (patch.ai_api_timeout_sec !== undefined) {
+      const timeoutSec = Number(patch.ai_api_timeout_sec)
+      if (Number.isFinite(timeoutSec)) settings.ai_api_timeout_sec = Math.max(3, Math.min(60, Math.round(timeoutSec)))
+    }
+    if (patch.ai_intent_enabled !== undefined) settings.ai_intent_enabled = !!patch.ai_intent_enabled
+    if (patch.ai_correct_enabled !== undefined) settings.ai_correct_enabled = !!patch.ai_correct_enabled
     if (patch.enabled !== undefined) settings.enabled = !!patch.enabled
     this.save()
     return settings

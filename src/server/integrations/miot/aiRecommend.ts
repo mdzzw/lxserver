@@ -207,6 +207,8 @@ export interface RecommendOptions {
   type: string
   exclude: string[]
   limit: number
+  /** 跳过种子相似歌曲，直接用类型榜单/搜索：类型未识别、兜底流行时使用 */
+  forceChart?: boolean
 }
 
 export interface RecommendResult {
@@ -237,10 +239,13 @@ export const collectRecommendations = async (seed: MiotSong, options: RecommendO
     return false
   }
 
-  const neteaseId = await findNeteaseId(seed)
-  if (neteaseId) {
-    const similar = await fetchSimilarSongs(neteaseId, Math.min(30, limit + 10))
-    if (push(similar)) return { songs, type: options.type }
+  // 类型未识别时直接走该类型榜单，避免种子相似歌曲把推荐带回原风格
+  if (!options.forceChart) {
+    const neteaseId = await findNeteaseId(seed)
+    if (neteaseId) {
+      const similar = await fetchSimilarSongs(neteaseId, Math.min(30, limit + 10))
+      if (push(similar)) return { songs, type: options.type }
+    }
   }
 
   if (songs.length < limit && options.type) {

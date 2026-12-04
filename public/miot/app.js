@@ -9,6 +9,9 @@
     devices: [],
     playlists: [],
     commands: [],
+    accounts: [],
+    /** 已有账号时登录表单默认收起，点“添加账号”才展开 */
+    authFormOpen: false,
     ai: null,
     promptDefaults: { intent: '', classify: '' },
     current: null,
@@ -217,21 +220,29 @@
       refreshVoiceLog(),
     ])
     startTimers()
-    if (state.authTab === 'qrcode' && !state.qr.loginId) void startQRCode()
+    // 已有账号时登录表单默认收起，不主动拉二维码
+    if (state.accounts.length === 0 && state.authTab === 'qrcode' && !state.qr.loginId) void startQRCode()
+  }
+
+  /** 只刷新状态类 UI，不回填表单：自动保存后用，避免覆盖正在编辑的输入 */
+  const applyStatusMeta = data => {
+    state.status = data
+    if (data.promptDefaults) state.promptDefaults = data.promptDefaults
+    $('streamBaseUrl').textContent = data.streamBaseUrl || ''
+    $('footerStream').textContent = data.streamBaseUrl ? `推流地址 ${data.streamBaseUrl}` : ''
+    const enabled = data.settings ? !!data.settings.enabled : false
+    $('heroEnabled').textContent = enabled ? '集成已启用' : '集成已停用'
+    $('heroEnabled').className = `pill ${enabled ? 'ok' : 'bad'}`
+    applyAi(data.ai)
+    setBadge(enabled ? `已连接 · ${state.devices.length} 台设备` : '已连接 · 集成停用', enabled ? 'ok' : 'warn')
   }
 
   const applyStatus = data => {
-    state.status = data
-    if (data.promptDefaults) state.promptDefaults = data.promptDefaults
+    applyStatusMeta(data)
     fillSettings(data.settings)
+    fillAiSettings(data.settings)
     renderAccounts(data.accounts || [])
     renderUserOptions(data.lxUsers || [])
-    $('streamBaseUrl').textContent = data.streamBaseUrl || ''
-    $('footerStream').textContent = data.streamBaseUrl ? `推流地址 ${data.streamBaseUrl}` : ''
-    $('heroEnabled').textContent = data.settings.enabled ? '集成已启用' : '集成已停用'
-    $('heroEnabled').className = `pill ${data.settings.enabled ? 'ok' : 'bad'}`
-    applyAi(data.ai)
-    setBadge(data.settings.enabled ? `已连接 · ${data.devices.length} 台设备` : '已连接 · 集成停用', data.settings.enabled ? 'ok' : 'warn')
   }
   const refreshStatus = async () => {
     const data = await api('/api/miot/status')
@@ -252,6 +263,15 @@
     } else {
       pill.textContent = 'AI分析关闭'
       pill.className = 'pill'
+    }
+    const panelPill = $('aiProviderPill')
+    if (panelPill) {
+      const label = ai.providerLabel || (ai.provider === 'openai' ? '外部大模型' : '小爱音箱内置 AI')
+      const model = ai.model ? ` · ${ai.model}` : ''
+      panelPill.textContent = ai.enabled
+        ? `${label}${model} · 今日 ${ai.dailyCount}/${ai.dailyLimit}`
+        : 'AI 分析关闭'
+      panelPill.className = `pill ${ai.error ? 'bad' : ai.enabled ? 'ok' : ''}`.trim()
     }
     const error = ai.error
     $('aiErrorPanel').classList.toggle('hidden', !error)
@@ -302,19 +322,143 @@
     $('setVipAutoDownload').checked = !!settings.vip_auto_download
     $('setKeepLight').checked = !!settings.keep_light
     $('setAnnounce').checked = !!settings.announce_song
+    $('setFilterDisliked').checked = settings.filter_disliked !== false
+  }
+
+  /** AI 面板：来源选择控制外部模型字段的显示 */
+  const toggleAiApiFields = provider => {
+    $('aiApiFields').classList.toggle('hidden', provider !== 'openai')
+  }
+
+  const fillAiSettings = settings => {
+    if (!settings) return
     $('setAiAnalysis').checked = !!settings.ai_recommend_enabled
+    const provider = settings.ai_provider === 'openai' ? 'openai' : 'xiaoai'
+    document.querySelectorAll('input[name="aiProvider"]').forEach(input => {
+      input.checked = input.value === provider
+    })
+    toggleAiApiFields(provider)
+
+    $('setAiApiBase').value = settings.ai_api_base_url || ''
+    $('setAiApiModel').value = settings.ai_api_model || ''
+    $('setAiApiTemperature').value = settings.ai_api_temperature ?? 0.2
+    $('setAiApiTimeout').value = settings.ai_api_timeout_sec || 15
+    // key 不回显：留空表示沿用已保存的值
+    $('setAiApiKey').value = ''
+    $('setAiApiKey').placeholder = settings.ai_api_key_set
+      ? `已保存 ${settings.ai_api_key_tail || ''}，留空不修改`
+      : '留空表示不修改'
+    $('aiApiKeyHint').textContent = settings.ai_api_key_set
+      ? '已保存 API Key；输入新值可覆盖，清空需要在输入框里填 __clear__ 后保存。'
+      : '尚未保存 API Key。'
+
     $('setAiDailyLimit').value = settings.ai_daily_limit || 60
     $('setAiFailureThreshold').value = settings.ai_failure_threshold || 3
     $('setAiFailureWindow').value = settings.ai_failure_window_min || 10
     $('setAiClassifyTimeout').value = settings.ai_classify_timeout_sec || 25
     $('setAiIntentTimeout').value = settings.ai_intent_timeout_sec || 8
     $('setAiRetryCount').value = settings.ai_retry_count ?? 1
+    $('setAiIntentEnabled').checked = settings.ai_intent_enabled !== false
+    $('setAiCorrectEnabled').checked = settings.ai_correct_enabled !== false
     $('setAiIntentPrompt').value = settings.ai_intent_prompt || state.promptDefaults.intent || ''
     $('setAiClassifyPrompt').value = settings.ai_classify_prompt || state.promptDefaults.classify || ''
   }
 
-  const saveSettings = async event => {
-    event.preventDefault()
+  /**
+   * 自动保存：修改后 600ms 静默提交，保存中再次修改则排队等本轮结束。
+   * 行内提示代替 toast，保存失败标红并保留输入内容。
+   */
+  const createAutoSaver = (save, hintId) => {
+    let timer = null
+    let saving = false
+    let queued = false
+    const setHint = (text, bad = false) => {
+      const el = $(hintId)
+      if (!el) return
+      el.textContent = text
+      el.classList.toggle('save-error', bad)
+    }
+    const run = async () => {
+      if (saving) {
+        queued = true
+        return
+      }
+      saving = true
+      try {
+        await save()
+        setHint(`已自动保存 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`)
+      } catch (err) {
+        setHint(`保存失败：${err.message || err}`, true)
+      } finally {
+        saving = false
+        if (queued) {
+          queued = false
+          void run()
+        }
+      }
+    }
+    return {
+      schedule() {
+        clearTimeout(timer)
+        setHint('修改中…')
+        timer = setTimeout(() => { void run() }, 600)
+      },
+      flush() {
+        clearTimeout(timer)
+        return run()
+      },
+    }
+  }
+
+  const saveAiSettings = async () => {
+    const selected = document.querySelector('input[name="aiProvider"]:checked')
+    const provider = selected && selected.value === 'openai' ? 'openai' : 'xiaoai'
+    const body = {
+      ai_recommend_enabled: $('setAiAnalysis').checked,
+      ai_provider: provider,
+      ai_api_base_url: $('setAiApiBase').value.trim(),
+      // 空串 = 不修改；__clear__ = 清空
+      ai_api_key: $('setAiApiKey').value.trim(),
+      ai_api_model: $('setAiApiModel').value.trim(),
+      ai_api_temperature: Number($('setAiApiTemperature').value) || 0,
+      ai_api_timeout_sec: Number($('setAiApiTimeout').value) || 15,
+      ai_daily_limit: Number($('setAiDailyLimit').value) || 60,
+      ai_failure_threshold: Number($('setAiFailureThreshold').value) || 3,
+      ai_failure_window_min: Number($('setAiFailureWindow').value) || 10,
+      ai_classify_timeout_sec: Number($('setAiClassifyTimeout').value) || 25,
+      ai_intent_timeout_sec: Number($('setAiIntentTimeout').value) || 8,
+      ai_retry_count: Number($('setAiRetryCount').value) || 0,
+      ai_intent_enabled: $('setAiIntentEnabled').checked,
+      ai_correct_enabled: $('setAiCorrectEnabled').checked,
+      ai_intent_prompt: customPrompt('setAiIntentPrompt', state.promptDefaults.intent),
+      ai_classify_prompt: customPrompt('setAiClassifyPrompt', state.promptDefaults.classify),
+    }
+    try {
+      const data = await api('/api/miot/settings', { method: 'POST', body })
+      const nextStatus = { ...state.status, settings: data.settings }
+      if (data.promptDefaults) nextStatus.promptDefaults = data.promptDefaults
+      if (data.ai) nextStatus.ai = data.ai
+      applyStatusMeta(nextStatus)
+      // 不回填表单，只同步 key 的显示状态
+      if (body.ai_api_key) $('setAiApiKey').value = ''
+      $('setAiApiKey').placeholder = data.settings.ai_api_key_set
+        ? `已保存 ${data.settings.ai_api_key_tail || ''}，留空不修改`
+        : '留空表示不修改'
+      $('aiApiKeyHint').textContent = data.settings.ai_api_key_set
+        ? '已保存 API Key；输入新值可覆盖，填 __clear__ 后保存可清空。'
+        : '尚未保存 API Key。'
+      return data
+    } catch (err) {
+      // 保存失败时按后端状态还原总开关，避免界面与后端不一致
+      const fallback = state.status && state.status.settings
+      $('setAiAnalysis').checked = fallback ? !!fallback.ai_recommend_enabled : false
+      await refreshAi().catch(() => {})
+      throw err
+    }
+  }
+
+  const saveSettings = async () => {
+    const prev = state.status && state.status.settings
     const body = {
       enabled: $('setEnabled').checked,
       username: $('setUsername').value.trim(),
@@ -328,38 +472,36 @@
       vip_auto_download: $('setVipAutoDownload').checked,
       keep_light: $('setKeepLight').checked,
       announce_song: $('setAnnounce').checked,
-      ai_recommend_enabled: $('setAiAnalysis').checked,
-      ai_daily_limit: Number($('setAiDailyLimit').value) || 60,
-      ai_failure_threshold: Number($('setAiFailureThreshold').value) || 3,
-      ai_failure_window_min: Number($('setAiFailureWindow').value) || 10,
-      ai_classify_timeout_sec: Number($('setAiClassifyTimeout').value) || 25,
-      ai_intent_timeout_sec: Number($('setAiIntentTimeout').value) || 8,
-      ai_retry_count: Number($('setAiRetryCount').value) || 0,
-      ai_intent_prompt: customPrompt('setAiIntentPrompt', state.promptDefaults.intent),
-      ai_classify_prompt: customPrompt('setAiClassifyPrompt', state.promptDefaults.classify),
+      filter_disliked: $('setFilterDisliked').checked,
     }
-    try {
-      const data = await api('/api/miot/settings', { method: 'POST', body })
-      toast('设置已保存', 'ok')
-      const nextStatus = { ...state.status, settings: data.settings }
-      if (data.promptDefaults) nextStatus.promptDefaults = data.promptDefaults
-      if (data.ai) nextStatus.ai = data.ai
-      applyStatus(nextStatus)
-      await refreshPlaylists()
-    } catch (err) {
-      toast(err.message, 'error')
-      await refreshAi().catch(() => {})
+    const data = await api('/api/miot/settings', { method: 'POST', body })
+    const nextStatus = { ...state.status, settings: data.settings }
+    if (data.promptDefaults) nextStatus.promptDefaults = data.promptDefaults
+    if (data.ai) nextStatus.ai = data.ai
+    applyStatusMeta(nextStatus)
+    // 只有用户或默认歌单变化才需要刷新歌单选项
+    const next = data.settings || {}
+    if (!prev || prev.username !== next.username || prev.default_playlist_id !== next.default_playlist_id) {
+      await refreshPlaylists().catch(() => {})
     }
+    return data
   }
 
   // ===== 小米账号 =====
 
   const renderAccounts = accounts => {
-    if (!accounts.length) {
-      $('accountList').innerHTML = '<div class="muted">尚未登录小米账号</div>'
+    state.accounts = Array.isArray(accounts) ? accounts : []
+    const hasAccounts = state.accounts.length > 0
+    const showForms = !hasAccounts || state.authFormOpen
+    // 已有账号时收起扫码/密码/Token 表单，只留账号列表；点“添加账号”再展开
+    $('authForms').classList.toggle('hidden', !showForms)
+    $('accountSection').classList.toggle('hidden', !hasAccounts)
+    $('authAddBtn').classList.toggle('hidden', !hasAccounts || showForms)
+    if (!hasAccounts) {
+      $('accountList').innerHTML = ''
       return
     }
-    $('accountList').innerHTML = accounts.map(account => `
+    $('accountList').innerHTML = state.accounts.map(account => `
       <div class="list-item">
         <div class="main">
           <div class="title">${esc(account.username)}</div>
@@ -374,6 +516,7 @@
   const handleLoginResult = async result => {
     if (result.state === 'success') {
       state.loginId = ''
+      state.authFormOpen = false
       qrReset()
       $('captchaBox').classList.add('hidden')
       $('verifyBox').classList.add('hidden')
@@ -591,6 +734,7 @@
         if (!confirm('确定退出该小米账号？其设备与播放记录会被移除。')) return
         await api('/api/miot/logout', { method: 'POST', body: { accountId } })
         toast('已退出账号', 'ok')
+        state.authFormOpen = false
         if (state.current && state.current.accountId === accountId) writeCurrent(null)
         await refreshStatus()
         await refreshDevices(true)
@@ -905,6 +1049,7 @@
     ['sleep_timer', '睡眠定时'],
     ['cancel_sleep_timer', '取消睡眠定时'],
     ['query_sleep_timer', '查询睡眠定时'],
+    ['query_song_info', '查询当前歌曲信息（歌名 / 歌手 / 专辑）'],
   ]
 
   const COMMAND_TYPE_LABELS = Object.fromEntries(COMMAND_TYPES)
@@ -932,6 +1077,7 @@
     dislike_song: '只记录当前歌曲与歌手这一版（歌名@歌手），不会连带屏蔽整首歌或整个歌手；标记成功后自动切到下一首，取消不喜欢不切歌。',
     dislike_artist: '把当前歌曲的歌手加入“不喜欢歌手”，合唱歌曲会拆分并加入所有歌手；标记成功后自动切到下一首，取消时按同样口径移除且不切歌。',
     dislike_album: '把当前歌曲的专辑加入“不喜欢专辑”；标记成功后自动切到下一首，取消时按同名专辑移除且不切歌。',
+    query_song_info: '播报当前播放歌曲的歌名、歌手和专辑；没有歌手或专辑信息时只播已知部分，不改变播放内容。',
   }
 
   const commandTypeLabel = type => COMMAND_TYPE_LABELS[type] || type
@@ -1174,20 +1320,102 @@
       } catch (err) { toast(err.message, 'error') }
     })
 
-    $('settingsForm').addEventListener('submit', saveSettings)
+    const settingsSaver = createAutoSaver(saveSettings, 'settingsSaveHint')
+    const aiSaver = createAutoSaver(saveAiSettings, 'aiSaveHint')
+    const bindAutoSave = (form, saver) => {
+      if (!form) return
+      form.querySelectorAll('input, select, textarea').forEach(el => {
+        if (el.dataset.noAutosave !== undefined) return
+        el.addEventListener('change', () => saver.schedule())
+      })
+      form.addEventListener('submit', event => {
+        event.preventDefault()
+        void saver.flush()
+      })
+    }
+    bindAutoSave($('settingsForm'), settingsSaver)
+    bindAutoSave($('aiForm'), aiSaver)
+    document.querySelectorAll('input[name="aiProvider"]').forEach(input => {
+      input.addEventListener('change', () => {
+        if (input.checked) toggleAiApiFields(input.value)
+      })
+    })
+    $('testAiBtn').addEventListener('click', async () => {
+      const btn = $('testAiBtn')
+      btn.disabled = true
+      $('aiApiKeyHint').textContent = '测试中…'
+      try {
+        const data = await api('/api/miot/ai/test', {
+          method: 'POST',
+          body: {
+            baseUrl: $('setAiApiBase').value.trim(),
+            apiKey: $('setAiApiKey').value.trim(),
+            model: $('setAiApiModel').value.trim(),
+            timeoutSec: Number($('setAiApiTimeout').value) || 15,
+          },
+        })
+        $('aiApiKeyHint').textContent = data.ok
+          ? `连接成功 ${data.latencyMs}ms：${data.reply || '(空回答)'}`
+          : `连接失败：${data.error || '未知错误'}`
+        toast(data.ok ? '外部模型连接成功' : '外部模型连接失败', data.ok ? 'ok' : 'error')
+      } catch (err) {
+        $('aiApiKeyHint').textContent = `连接失败：${err.message}`
+        toast(err.message, 'error')
+      } finally {
+        btn.disabled = false
+      }
+    })
+    $('aiTestIntentBtn').addEventListener('click', async () => {
+      const query = $('aiTestQuery').value.trim()
+      if (!query) {
+        toast('先输入一句话再测试', 'error')
+        return
+      }
+      const btn = $('aiTestIntentBtn')
+      btn.disabled = true
+      $('aiTestResult').textContent = '测试中…'
+      try {
+        const target = currentTarget()
+        const data = await api('/api/miot/ai/test-intent', {
+          method: 'POST',
+          body: {
+            query,
+            accountId: target ? target.accountId : undefined,
+            deviceId: target ? target.deviceId : undefined,
+          },
+        })
+        if (data.ok) {
+          const intent = data.intent
+            ? `${data.intent.type}${data.intent.argument ? `：${data.intent.argument}` : ''}`
+            : '无意图'
+          const source = data.provider === 'openai' ? data.model || '外部模型' : '小爱内置'
+          $('aiTestResult').textContent = `${intent} · ${data.latencyMs}ms · ${source}${data.answer ? ` · 回答：${data.answer}` : ''}`
+        } else {
+          $('aiTestResult').textContent = `测试失败：${data.note || '未知错误'}`
+        }
+      } catch (err) {
+        $('aiTestResult').textContent = `测试失败：${err.message}`
+      } finally {
+        btn.disabled = false
+      }
+    })
     $('resetAiIntentPrompt').addEventListener('click', () => {
       $('setAiIntentPrompt').value = state.promptDefaults.intent || ''
-      toast('已填回默认意图解析提示词，点保存后生效', 'ok')
+      aiSaver.schedule()
+      toast('已填回默认意图解析提示词，自动保存中', 'ok')
     })
     $('resetAiClassifyPrompt').addEventListener('click', () => {
       $('setAiClassifyPrompt').value = state.promptDefaults.classify || ''
-      toast('已填回默认歌曲分类提示词，点保存后生效', 'ok')
+      aiSaver.schedule()
+      toast('已填回默认歌曲分类提示词，自动保存中', 'ok')
     })
     $('setAiAnalysis').addEventListener('change', () => {
       if ($('setAiAnalysis').checked && state.ai && state.ai.error) {
         $('setAiAnalysis').checked = false
         toast('存在未清除的 AI 错误，请先在页面顶部清除错误记录，再手动打开开关', 'error')
+        return
       }
+      aiSaver.schedule()
     })
     $('aiClearBtn').addEventListener('click', clearAiError)
     $('miLoginBtn').addEventListener('click', miLogin)
@@ -1200,6 +1428,11 @@
     })
     $('qrRefreshBtn').addEventListener('click', () => { void startQRCode() })
     $('accountList').addEventListener('click', handleAccountAction)
+    $('authAddBtn').addEventListener('click', () => {
+      state.authFormOpen = true
+      renderAccounts(state.accounts)
+      $('miUsername').focus()
+    })
 
     $('deviceList').addEventListener('change', handleDeviceChange)
     $('deviceList').addEventListener('click', handleDeviceClick)

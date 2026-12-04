@@ -18,6 +18,8 @@ export const AI_TYPE_CACHE_TTL_MS = 30 * 24 * 3600 * 1000
 /** “其他”没有区分度，只短暂缓存，避免分类偏差长期污染推荐 */
 export const AI_OTHER_TYPE = '其他'
 export const AI_OTHER_TYPE_CACHE_TTL_MS = 5 * 60 * 1000
+/** 类型未识别时兜底推荐该类型（提示语也用它） */
+export const AI_FALLBACK_TYPE = '流行'
 
 export const getAiTypeCacheTtlMs = (type: string): number =>
   type === AI_OTHER_TYPE ? AI_OTHER_TYPE_CACHE_TTL_MS : AI_TYPE_CACHE_TTL_MS

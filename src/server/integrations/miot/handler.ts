@@ -38,6 +38,20 @@ const requireString = (value: unknown, field: string): string => {
   return text
 }
 
+/** 外部模型 key 只回尾号，避免明文进浏览器；空串表示“不修改” */
+const maskSettings = <T extends Record<string, any>>(settings: T): T & {
+  ai_api_key_set: boolean
+  ai_api_key_tail: string
+} => {
+  const key = String(settings.ai_api_key || '')
+  return {
+    ...settings,
+    ai_api_key: '',
+    ai_api_key_set: !!key,
+    ai_api_key_tail: key ? `••••${key.slice(-4)}` : '',
+  }
+}
+
 const viewForClient = (view: MiotPlaybackView | null) => {
   if (!view) return null
   const { songs, ...rest } = view
@@ -63,7 +77,7 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse, pathna
     const settings = service.getSettings()
     sendJson(res, 200, {
       success: true,
-      settings,
+      settings: maskSettings(settings),
       promptDefaults: service.getPromptDefaults(),
       ai: service.getAiState(),
       accounts: service.getAccountsSafe(),
@@ -97,7 +111,7 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse, pathna
   }
 
   if (pathname === '/api/miot/settings' && method === 'GET') {
-    sendJson(res, 200, { success: true, settings: service.getSettings(), promptDefaults: service.getPromptDefaults() })
+    sendJson(res, 200, { success: true, settings: maskSettings(service.getSettings()), promptDefaults: service.getPromptDefaults() })
     return
   }
 
@@ -105,10 +119,33 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse, pathna
     const body = await readJsonBody(req)
     try {
       const settings = service.updateSettings(body)
-      sendJson(res, 200, { success: true, settings, promptDefaults: service.getPromptDefaults(), ai: service.getAiState() })
+      sendJson(res, 200, { success: true, settings: maskSettings(settings), promptDefaults: service.getPromptDefaults(), ai: service.getAiState() })
     } catch (err: any) {
       sendJson(res, 400, { success: false, message: err?.message || String(err), ai: service.getAiState() })
     }
+    return
+  }
+
+  if (pathname === '/api/miot/ai/test' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const result = await service.testAiProvider({
+      baseUrl: body.baseUrl !== undefined ? String(body.baseUrl) : undefined,
+      apiKey: body.apiKey !== undefined ? String(body.apiKey) : undefined,
+      model: body.model !== undefined ? String(body.model) : undefined,
+      timeoutSec: body.timeoutSec !== undefined ? Number(body.timeoutSec) : undefined,
+    })
+    sendJson(res, 200, { success: true, ...result })
+    return
+  }
+
+  if (pathname === '/api/miot/ai/test-intent' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const result = await service.testAiIntent(
+      requireString(body.query, 'query'),
+      body.accountId ? String(body.accountId) : undefined,
+      body.deviceId ? String(body.deviceId) : undefined,
+    )
+    sendJson(res, 200, { success: true, ...result })
     return
   }
 

@@ -1228,3 +1228,64 @@ footer {
     padding: 8px 12px;
   }
 }
+
+/* ===== AI 面板：来源选择 ===== */
+
+.ai-provider-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 680px) {
+  .ai-provider-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ai-provider-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-main);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel, transparent);
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+}
+
+.ai-provider-card:hover {
+  border-color: var(--c-500);
+}
+
+.ai-provider-card:has(input:checked) {
+  border-color: var(--c-500);
+  background: var(--accent-soft);
+}
+
+.ai-provider-card input {
+  margin-top: 3px;
+  accent-color: var(--c-500);
+}
+
+.ai-provider-body {
+  min-width: 0;
+}
+
+.ai-provider-body strong {
+  display: block;
+  margin-bottom: 2px;
+}
+
+#aiApiFields .form-grid {
+  padding: 10px 12px;
+  border: 1px solid var(--border-dim);
+  border-radius: var(--radius-md);
+}
+
+/* 自动保存状态：失败时标红 */
+#settingsSaveHint.save-error,
+#aiSaveHint.save-error {
+  color: var(--danger);
+}

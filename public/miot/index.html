@@ -93,7 +93,7 @@
           <div class="ai-error-title">AI分析已自动关闭</div>
           <div id="aiErrorText" class="ai-error-text"></div>
           <div id="aiErrorMeta" class="muted"></div>
-          <div class="hint-text">处理完错误后先点“清除错误记录”，再回到运行设置里手动重新打开 AI分析开关。错误也会通过音箱语音提示。</div>
+          <div class="hint-text">处理完错误后先点“清除错误记录”，再到下方“AI 分析”面板手动重新打开开关。错误也会通过音箱语音提示。</div>
         </div>
         <button id="aiClearBtn" class="btn small" type="button"><i class="fas fa-eraser"></i>清除错误记录</button>
       </section>
@@ -161,58 +161,12 @@
                 <input id="setAnnounce" type="checkbox">
               </div>
               <div class="field switch">
-                <label for="setAiAnalysis">AI分析（内置AI的音箱可用其他音箱自测）</label>
-                <input id="setAiAnalysis" type="checkbox">
+                <label for="setFilterDisliked">播放前过滤不喜欢歌曲</label>
+                <input id="setFilterDisliked" type="checkbox">
               </div>
-            </div>
-            <div class="field">
-              <label for="setAiDailyLimit">AI 每日额度（次）</label>
-              <input id="setAiDailyLimit" type="number" min="1" max="200" step="1" value="60">
-            </div>
-            <div class="field">
-              <label for="setAiFailureThreshold">连续失败阈值（次）</label>
-              <input id="setAiFailureThreshold" type="number" min="1" max="10" step="1" value="3">
-            </div>
-            <div class="field">
-              <label for="setAiFailureWindow">失败统计窗口（分钟）</label>
-              <input id="setAiFailureWindow" type="number" min="1" max="60" step="1" value="10">
-            </div>
-            <div class="field">
-              <label for="setAiClassifyTimeout">分类等待超时（秒）</label>
-              <input id="setAiClassifyTimeout" type="number" min="5" max="60" step="1" value="25">
-            </div>
-            <div class="field">
-              <label for="setAiIntentTimeout">意图解析超时（秒）</label>
-              <input id="setAiIntentTimeout" type="number" min="2" max="30" step="1" value="8">
-            </div>
-            <div class="field">
-              <label for="setAiRetryCount">AI 重试次数（次）</label>
-              <input id="setAiRetryCount" type="number" min="0" max="5" step="1" value="1">
-            </div>
-            <div class="field wide prompt-field">
-              <div class="prompt-head">
-                <label for="setAiIntentPrompt">意图解析提示词</label>
-                <button type="button" id="resetAiIntentPrompt" class="btn small ghost"><i class="fas fa-rotate-left"></i>恢复默认</button>
-              </div>
-              <textarea id="setAiIntentPrompt" rows="4" maxlength="3000" spellcheck="false" placeholder="留空使用内置默认提示词"></textarea>
-              <div class="field-hint">占位符：<code>{query}</code> 用户原话，<code>{types}</code> 可选歌曲类型，<code>{commands}</code> 由下方“语音”口令列表自动生成的口令表，<code>{examples}</code> 按口令表生成的示例。没有 <code>{commands}</code> 时会自动插入到用户原话之前；没有 <code>{query}</code> 时会在末尾补上用户原话。</div>
-            </div>
-            <div class="field wide prompt-field">
-              <div class="prompt-head">
-                <label for="setAiClassifyPrompt">歌曲分类提示词</label>
-                <button type="button" id="resetAiClassifyPrompt" class="btn small ghost"><i class="fas fa-rotate-left"></i>恢复默认</button>
-              </div>
-              <textarea id="setAiClassifyPrompt" rows="3" maxlength="3000" spellcheck="false" placeholder="留空使用内置默认提示词"></textarea>
-              <div class="field-hint">占位符：<code>{song}</code> 歌名（含歌手），<code>{title}</code> 仅歌名，<code>{singer}</code> 歌手，<code>{types}</code> 可选歌曲类型。缺少歌曲信息或类型时会自动补上。</div>
-            </div>
-            <div class="field wide hint-text">
-              AI分析：一个开关同时控制“自动推歌”和“语音意图解析”。点播单曲并确认音箱真正起播后，首次遇到新歌才会让小爱判断类型并续播同类；规则口令没命中、且原话与歌曲或播放器相关时，才会把原话按下方“语音”口令表解析成播放口令。点歌搜索结果与原话对不上（多为语音识别错别字）时，会先用一次“歌名纠正”让小爱给出更可能的歌名再重搜，仍不可靠就播报没找到，不会硬播错歌。天气、新闻、聊天、家电控制等与歌曲无关的话术会在本地直接过滤，不会调用 AI、不消耗额度。内置小爱的音箱可直接使用，其他音箱可先用下方“语音测试”自测。偶发未响应或超时会保持开关开启并累计次数，只在统计窗口内连续达到阈值时才自动关闭；登录或 Token 失效会立即关闭。自动推歌、意图解析与歌名纠正共用上面的每日额度（默认 60 次，可调 1–200）。分类等待超时与意图解析超时可按需调整（默认 25 秒 / 8 秒，调大后等待小爱回答更久）；超时或回答无法识别时会按“AI 重试次数”自动重试（默认 1 次，0 为不重试，每次重试都会再消耗 1 次每日额度）。两个提示词留空即用内置默认，修改后点保存立即生效，无需发版。
             </div>
             <div class="field wide">
-              <div class="row">
-                <button type="submit" class="btn primary"><i class="fas fa-check"></i>保存设置</button>
-                <span class="muted">修改后立即生效</span>
-              </div>
+              <span id="settingsSaveHint" class="muted">修改后自动保存</span>
             </div>
           </form>
         </section>
@@ -220,9 +174,13 @@
         <section class="card">
           <div class="card-head">
             <h2><i class="fas fa-user-circle"></i>小米账号</h2>
-            <span class="hint">密码不会保存，仅保留登录令牌</span>
+            <div class="row">
+              <span class="hint">密码不会保存，仅保留登录令牌</span>
+              <button id="authAddBtn" class="btn small ghost hidden" type="button"><i class="fas fa-plus"></i>添加账号</button>
+            </div>
           </div>
 
+          <div id="authForms" class="hidden">
           <div class="tabs" role="tablist">
             <button class="tab active" type="button" role="tab" data-auth-tab="qrcode"><i class="fas fa-qrcode"></i>扫码登录</button>
             <button class="tab" type="button" role="tab" data-auth-tab="password"><i class="fas fa-key"></i>密码登录</button>
@@ -289,16 +247,151 @@
             </div>
             <button id="tokenLoginBtn" class="btn primary block" type="button"><i class="fas fa-link"></i>使用 Token 登录</button>
           </div>
-
-          <div class="divider"></div>
-          <div class="card-subhead">
-            <span>已登录账号</span>
-            <span class="spacer"></span>
-            <span class="muted">token 过期前会自动续期</span>
           </div>
-          <div id="accountList" class="list"></div>
+
+          <div id="accountSection" class="hidden">
+            <div class="divider"></div>
+            <div class="card-subhead">
+              <span>已登录账号</span>
+              <span class="spacer"></span>
+              <span class="muted">token 过期前会自动续期</span>
+            </div>
+            <div id="accountList" class="list"></div>
+          </div>
         </section>
       </div>
+
+      <section id="aiPanel" class="card ai-panel">
+        <div class="card-head">
+          <h2><i class="fas fa-robot"></i>AI 分析</h2>
+          <span id="aiProviderPill" class="pill">小爱内置 · 今日 0/60</span>
+        </div>
+
+        <form id="aiForm" class="form-grid">
+          <div class="field wide switch">
+            <label for="setAiAnalysis">启用 AI 分析（自动推歌 + 意图解析 + 歌名纠正）</label>
+            <input id="setAiAnalysis" data-no-autosave type="checkbox">
+          </div>
+
+          <div class="field wide">
+            <div class="ai-provider-grid">
+              <label class="ai-provider-card">
+                <input type="radio" name="aiProvider" value="xiaoai">
+                <div class="ai-provider-body">
+                  <strong>小爱音箱内置 AI</strong>
+                  <div class="field-hint">需要设备在线；提问会短暂打断播放，首次分类约等 25 秒。</div>
+                </div>
+              </label>
+              <label class="ai-provider-card">
+                <input type="radio" name="aiProvider" value="openai">
+                <div class="ai-provider-body">
+                  <strong>外部大模型</strong>
+                  <div class="field-hint">OpenAI 兼容接口，不打断播放；支持 DeepSeek / Kimi / 通义 / 智谱 / Ollama 等。</div>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div id="aiApiFields" class="field wide hidden">
+            <div class="form-grid">
+              <div class="field wide">
+                <label for="setAiApiBase">Base URL</label>
+                <input id="setAiApiBase" placeholder="https://api.deepseek.com/v1">
+                <div class="field-hint">填到 <code>/v1</code> 即可；省略协议会自动补 <code>https://</code>，省略版本号会自动补 <code>/v1</code>。</div>
+              </div>
+              <div class="field">
+                <label for="setAiApiKey">API Key</label>
+                <div class="row">
+                  <input id="setAiApiKey" type="password" autocomplete="off" placeholder="留空表示不修改">
+                  <button type="button" id="testAiBtn" class="btn ghost small"><i class="fas fa-plug"></i>测试连接</button>
+                </div>
+                <div id="aiApiKeyHint" class="field-hint"></div>
+              </div>
+              <div class="field">
+                <label for="setAiApiModel">模型</label>
+                <input id="setAiApiModel" placeholder="deepseek-chat">
+              </div>
+              <div class="field">
+                <label for="setAiApiTemperature">温度</label>
+                <input id="setAiApiTemperature" type="number" min="0" max="2" step="0.1" value="0.2">
+              </div>
+              <div class="field">
+                <label for="setAiApiTimeout">请求超时（秒）</label>
+                <input id="setAiApiTimeout" type="number" min="3" max="60" step="1" value="15">
+              </div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="setAiDailyLimit">AI 每日额度（次）</label>
+            <input id="setAiDailyLimit" type="number" min="1" max="200" step="1" value="60">
+          </div>
+          <div class="field">
+            <label for="setAiFailureThreshold">连续失败阈值（次）</label>
+            <input id="setAiFailureThreshold" type="number" min="1" max="10" step="1" value="3">
+          </div>
+          <div class="field">
+            <label for="setAiFailureWindow">失败统计窗口（分钟）</label>
+            <input id="setAiFailureWindow" type="number" min="1" max="60" step="1" value="10">
+          </div>
+          <div class="field">
+            <label for="setAiClassifyTimeout">分类等待超时（秒）</label>
+            <input id="setAiClassifyTimeout" type="number" min="5" max="60" step="1" value="25">
+          </div>
+          <div class="field">
+            <label for="setAiIntentTimeout">意图解析超时（秒）</label>
+            <input id="setAiIntentTimeout" type="number" min="2" max="30" step="1" value="8">
+          </div>
+          <div class="field">
+            <label for="setAiRetryCount">AI 重试次数（次）</label>
+            <input id="setAiRetryCount" type="number" min="0" max="5" step="1" value="1">
+          </div>
+
+          <div class="switch-grid field wide">
+            <div class="field switch">
+              <label for="setAiIntentEnabled">意图解析</label>
+              <input id="setAiIntentEnabled" type="checkbox">
+            </div>
+            <div class="field switch">
+              <label for="setAiCorrectEnabled">歌名纠正</label>
+              <input id="setAiCorrectEnabled" type="checkbox">
+            </div>
+          </div>
+
+          <div class="field wide prompt-field">
+            <div class="prompt-head">
+              <label for="setAiIntentPrompt">意图解析提示词</label>
+              <button type="button" id="resetAiIntentPrompt" class="btn small ghost"><i class="fas fa-rotate-left"></i>恢复默认</button>
+            </div>
+            <textarea id="setAiIntentPrompt" rows="4" maxlength="3000" spellcheck="false" placeholder="留空使用内置默认提示词"></textarea>
+            <div class="field-hint">占位符：<code>{query}</code> 用户原话，<code>{types}</code> 可选歌曲类型，<code>{commands}</code> 由下方“语音”口令列表自动生成的口令表，<code>{examples}</code> 按口令表生成的示例。没有 <code>{commands}</code> 时会自动插入到用户原话之前；没有 <code>{query}</code> 时会在末尾补上用户原话。</div>
+          </div>
+          <div class="field wide prompt-field">
+            <div class="prompt-head">
+              <label for="setAiClassifyPrompt">歌曲分类提示词</label>
+              <button type="button" id="resetAiClassifyPrompt" class="btn small ghost"><i class="fas fa-rotate-left"></i>恢复默认</button>
+            </div>
+            <textarea id="setAiClassifyPrompt" rows="3" maxlength="3000" spellcheck="false" placeholder="留空使用内置默认提示词"></textarea>
+            <div class="field-hint">占位符：<code>{song}</code> 歌名（含歌手），<code>{title}</code> 仅歌名，<code>{singer}</code> 歌手，<code>{types}</code> 可选歌曲类型。缺少歌曲信息或类型时会自动补上。</div>
+          </div>
+
+          <div class="field wide">
+            <div class="row">
+              <input id="aiTestQuery" data-no-autosave placeholder="输入一句话测试意图解析，如：这首歌谁唱的">
+              <button type="button" id="aiTestIntentBtn" class="btn ghost"><i class="fas fa-flask"></i>测试</button>
+            </div>
+            <div id="aiTestResult" class="field-hint"></div>
+          </div>
+
+          <div class="field wide hint-text">
+            AI 分析：一个开关同时控制“自动推歌”“语音意图解析”和“歌名纠正”。小爱内置 AI 需要设备在线、提问会短暂打断播放；外部大模型走 OpenAI 兼容接口，不打断播放、速度更快，但需要自行填写 Base URL、API Key 和模型名。天气、新闻、聊天、家电控制等与歌曲无关的话术会在本地直接过滤，不调用 AI、不消耗额度。连续失败达到阈值会按上方统计窗口自动关闭并在页面顶部提示；外部模型的错误不会通过音箱播报。额度为三种能力共用。
+          </div>
+
+          <div class="field wide">
+            <span id="aiSaveHint" class="muted">修改后自动保存</span>
+          </div>
+        </form>
+      </section>
 
       <section class="card">
         <div class="card-head">

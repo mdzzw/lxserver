@@ -111,3 +111,8 @@ dist-electron/
 
 # Local tooling state
 .taste-skill/
+
+# 本地运行/调试产物
+.tmp-run-data/
+serverInfo.json
+.workbuddy/

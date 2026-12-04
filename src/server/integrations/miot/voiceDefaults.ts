@@ -28,15 +28,17 @@ export const getDefaultVoiceCommands = (): MiotVoiceCommand[] => [
   { type: 'dislike_album', keywords: ['不喜欢这张专辑', '不喜欢这个专辑', '不喜欢当前专辑'], param: 'add', enabled: true },
   { type: 'dislike_album', keywords: ['取消不喜欢这张专辑', '取消不喜欢这个专辑', '取消不喜欢当前专辑'], param: 'remove', enabled: true },
   { type: 'sleep_timer', keywords: ['分钟后停止播放', '分钟后暂停播放', '分钟后停止', '分钟后关闭', '小时后停止播放', '小时后停止', '小时后关闭', '首歌后停止播放', '首歌后停止', '首后停止播放', '首后停止', '首歌后暂停', '首后关闭'], enabled: true },
+  { type: 'query_song_info', keywords: ['歌曲信息', '当前歌曲信息', '这首歌的信息', '这首歌叫什么', '这是什么歌', '现在放的什么歌', '放的什么歌', '这首歌谁唱的', '这是谁唱的', '这首歌是什么专辑', '什么专辑', '哪张专辑'], enabled: true },
   { type: 'cancel_sleep_timer', keywords: ['取消定时', '取消倒计时', '取消睡眠定时', '取消定时停止'], enabled: true },
   { type: 'query_sleep_timer', keywords: ['还有多久停', '定时还剩', '倒计时还剩', '还剩多久'], enabled: true },
 ]
 
-export const VOICE_COMMAND_DEFAULTS_REV = 2
+export const VOICE_COMMAND_DEFAULTS_REV = 3
 
 // 只补新增类型，不覆盖或复活用户已删除的旧口令；靠 revision 保证只迁移一次。
 const VOICE_COMMAND_MIGRATIONS = [
   { rev: 2, types: ['dislike_song', 'dislike_artist', 'dislike_album'] },
+  { rev: 3, types: ['query_song_info'] },
 ]
 
 export interface VoiceCommandMigrationResult {

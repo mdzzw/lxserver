@@ -1,6 +1,7 @@
 import { LIST_IDS } from '@/constants'
 import { songKey } from './aiRecommend'
 import { addSongToList, addSongToLoved, isSongLoved, loadPlaylist, removeSongFromList, removeSongFromLoved, type LoadedPlaylist } from './library'
+import { loadMiotDislikeFilter, type MiotDislikeFilter } from './dislikeFilter'
 import { miotLog } from './log'
 import { shouldContinueWithRecommendations } from './recommendQueue'
 import { normalizePlayMode, type MiotStore } from './store'
@@ -277,6 +278,15 @@ export class MiotPlayer {
     this.lastTtsAt = Date.now()
   }
 
+  /**
+   * 小爱队列过滤：与落雪一致，命中不喜欢规则的歌曲不进入队列，播到残留命中项也会跳过。
+   * 设置里关闭「播放前过滤不喜欢歌曲」时返回 null，恢复原始行为。
+   */
+  private async loadDislikeFilter(): Promise<MiotDislikeFilter | null> {
+    if (this.settings.filter_disliked === false) return null
+    return loadMiotDislikeFilter(this.settings.username)
+  }
+
   private resetRecommendState(autoRecommend: boolean, seed?: MiotSong): void {
     this.autoRecommend = autoRecommend && !!seed
     this.recommendSeed = this.autoRecommend ? seed! : null
@@ -330,9 +340,12 @@ export class MiotPlayer {
     return task
   }
 
-  private appendRecommendations(pool: MiotSong[]): void {
+  private async appendRecommendations(pool: MiotSong[]): Promise<void> {
+    // 推荐池同样受不喜欢规则约束，避免追加后又靠 playWithSkip 逐首跳过
+    const filter = await this.loadDislikeFilter()
+    const usable = filter ? filter.filter(pool) : pool
     const existing = new Set(this.songs.map(song => songKey(song)))
-    const fresh = pool.filter(song => song?.name && !existing.has(songKey(song)) && !this.recommendPlayed.has(songKey(song)))
+    const fresh = usable.filter(song => song?.name && !existing.has(songKey(song)) && !this.recommendPlayed.has(songKey(song)))
     if (fresh.length === 0) return
 
     // 保留最近 20 首作为“上一首”历史，避免队列无限增长
@@ -358,9 +371,20 @@ export class MiotPlayer {
       if (options.announce) await this.say('这个歌单是空的')
       return false
     }
+    // 与落雪一致：命中不喜欢规则的歌曲不进入播放队列
+    const filter = await this.loadDislikeFilter()
+    const songs = filter ? filter.filter(playlist.songs) : playlist.songs
+    if (songs.length === 0) {
+      miotLog.info(`[MIoT] 歌单 "${playlist.name}" 的歌曲都已被标记不喜欢`)
+      if (options.announce) await this.say('这个歌单里的歌曲都已被标记不喜欢')
+      return false
+    }
+    if (songs.length !== playlist.songs.length) {
+      miotLog.info(`[MIoT] 歌单 "${playlist.name}" 已过滤 ${playlist.songs.length - songs.length} 首不喜欢的歌曲`)
+    }
     this.listId = playlist.id
     this.listName = playlist.name
-    this.songs = playlist.songs
+    this.songs = songs
     const start = this.mode === 'shuffle' ? Math.floor(Math.random() * this.songs.length) : 0
     return this.playWithSkip(start, MAX_CONSECUTIVE_SKIP, { announce: options.announce })
   }
@@ -369,10 +393,21 @@ export class MiotPlayer {
     await this.ensureLoaded()
     if (songs.length === 0) return false
     this.resetStreamFailureState()
+    // 与落雪一致：命中不喜欢规则的歌曲不进入播放队列
+    const filter = await this.loadDislikeFilter()
+    const kept = filter ? filter.filter(songs) : songs
+    if (kept.length === 0) {
+      miotLog.info(`[MIoT] 队列 "${name}" 的歌曲都已被标记不喜欢`)
+      if (options.announce) await this.say('这些歌曲都已被标记不喜欢')
+      return false
+    }
+    if (kept.length !== songs.length) {
+      miotLog.info(`[MIoT] 队列 "${name}" 已过滤 ${songs.length - kept.length} 首不喜欢的歌曲`)
+    }
     this.listId = TEMP_LIST_ID
     this.listName = name
-    this.songs = songs
-    this.resetRecommendState(!!options.autoRecommend, songs[0])
+    this.songs = kept
+    this.resetRecommendState(!!options.autoRecommend, kept[0])
     return this.playWithSkip(0, MAX_CONSECUTIVE_SKIP, { announce: options.announce })
   }
 
@@ -572,7 +607,7 @@ export class MiotPlayer {
       const pool = this.recommendPool.length > 0 ? this.recommendPool : await this.prepareRecommendations()
       if (generation !== this.generation) return
       if (pool.length > 0) {
-        this.appendRecommendations(pool)
+        await this.appendRecommendations(pool)
         nextIndex = this.nextIndex()
       }
     }
@@ -609,16 +644,36 @@ export class MiotPlayer {
   private async playWithSkip(startIndex: number, maxAttempts: number, options: PlayOptions = {}): Promise<boolean> {
     await this.ensureLoaded()
     const limit = Math.max(1, Math.min(maxAttempts, this.songs.length))
+    // 队列可能在构建后被拉黑（推荐池追加、语音标记），播放前逐首复检
+    const filter = await this.loadDislikeFilter()
     let index = startIndex
     let attempts = 0
     let scanned = 0
+    let skippedDisliked = 0
+    let dislikeExhausted = false
     while (attempts < limit && scanned < MAX_SCAN_SKIP) {
       scanned++
+      const candidate = this.songs[index]
+      if (candidate && filter?.isDisliked(candidate)) {
+        skippedDisliked++
+        miotLog.info(`[MIoT] 跳过不喜欢的歌曲 "${candidate.name}"${candidate.singer ? ` - ${candidate.singer}` : ''}`)
+        const skipTo = this.nextIndexFrom(index)
+        // 顺序/单曲队列到头，或随机队列只剩同一首：视为整段被拉黑
+        if (skipTo === null || skipTo === index) {
+          dislikeExhausted = true
+          break
+        }
+        index = skipTo
+        continue
+      }
       const failed = this.songs[index]
       const ok = await this.playIndex(index, attempts === 0
         ? { ...options, haltOnFailure: false }
         : { ...options, announce: false, consumeSleepSong: false, haltOnFailure: false })
-      if (ok) return true
+      if (ok) {
+        if (skippedDisliked > 0) miotLog.info(`[MIoT] 已跳过 ${skippedDisliked} 首不喜欢的歌曲`)
+        return true
+      }
       if (this.status !== 'error') return false
       if (this.lastFailureKind === 'control') {
         miotLog.warn(`[MIoT] 播放控制失败，保留队列不自动跳过 "${failed?.name ?? ''}"`)
@@ -643,6 +698,10 @@ export class MiotPlayer {
         miotLog.info(`[MIoT] 跳过 "${failed?.name ?? ''}" (${failed?.source ?? ''})：${this.error || '播放失败'}，尝试下一首`)
       }
       index = next
+    }
+    if (dislikeExhausted) {
+      miotLog.info(`[MIoT] 队列 "${this.listName}" 没有可播放的歌曲（全部命中不喜欢）`)
+      if (options.announce) await this.say('这些歌曲都已被标记不喜欢')
     }
     if (this.status === 'error') await this.haltDevice(this.generation)
     return false
@@ -1140,7 +1199,7 @@ export class MiotPlayer {
       })) {
         const pool = this.recommendPool.length > 0 ? this.recommendPool : await this.prepareRecommendations()
         if (pool.length > 0) {
-          this.appendRecommendations(pool)
+          await this.appendRecommendations(pool)
           nextIndex = this.nextIndex()
         }
       }
@@ -1154,7 +1213,19 @@ export class MiotPlayer {
     this.resetStreamFailureState()
     if (this.songs.length === 0) return false
     if (this.position() > 5) return this.playAt(this.index)
-    const prev = this.index > 0 ? this.index - 1 : (this.mode === 'loop' ? this.songs.length - 1 : -1)
+    // 上一首命中不喜欢时继续向前，和落雪跳过命中项的行为一致
+    const filter = await this.loadDislikeFilter()
+    let prev = this.index > 0 ? this.index - 1 : (this.mode === 'loop' ? this.songs.length - 1 : -1)
+    let scanned = 0
+    while (prev >= 0 && scanned < MAX_SCAN_SKIP) {
+      const song = this.songs[prev]
+      if (!song || !filter?.isDisliked(song)) break
+      scanned++
+      miotLog.info(`[MIoT] 上一首命中不喜欢，继续向前 "${song.name}"${song.singer ? ` - ${song.singer}` : ''}`)
+      const skipTo = prev > 0 ? prev - 1 : (this.mode === 'loop' ? this.songs.length - 1 : -1)
+      if (skipTo === prev) break
+      prev = skipTo
+    }
     if (prev < 0) return false
     return this.playIndex(prev, { consumeSleepSong: true })
   }

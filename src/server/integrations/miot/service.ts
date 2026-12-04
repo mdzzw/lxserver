@@ -3,6 +3,7 @@ import {
   AI_CLASSIFY_MARKER,
   AI_CLASSIFY_POLL_MS,
   AI_CORRECT_MARKER,
+  AI_FALLBACK_TYPE,
   AI_INTENT_MARKER,
   AI_INTENT_POLL_MS,
   AI_NOISE_GRACE_MS,
@@ -34,6 +35,7 @@ import {
   shouldAnalyzeIntent,
 } from './aiIntent'
 import { isPlaybackNoiseAnswer, selectLatestInternalAnswer } from './aiAsk'
+import { createOpenAiProvider, type AiChatProvider, type AiProviderId } from './aiProvider'
 import type { MiotVoiceIntentResult } from './aiIntent'
 import { hashAccountKey, randomToken } from './crypto'
 import { miotLog } from './log'
@@ -93,6 +95,23 @@ export interface MiotQRCodePollResult {
 const AUTH_SESSION_TTL_MS = 10 * 60 * 1000
 const QR_SESSION_TTL_MS = 10 * 60 * 1000
 const VOICE_LOG_LIMIT = 100
+
+/** 歌名纠正结果缓存：同一句错识别不重复问 AI，避免反复消耗每日额度 */
+const correctionCache = new Map<string, { name: string; at: number }>()
+const CORRECTION_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+const CORRECTION_CACHE_LIMIT = 200
+
+/** 类型未识别的兜底提示按种子去重：同一首歌只播报一次，避免每次队尾预取都重复 */
+const fallbackNotified = new Set<string>()
+const FALLBACK_NOTIFIED_LIMIT = 200
+
+const rememberCorrection = (key: string, name: string): void => {
+  correctionCache.set(key, { name, at: Date.now() })
+  if (correctionCache.size <= CORRECTION_CACHE_LIMIT) return
+  // Map 保持插入顺序，最早写入的就是最旧的一条
+  const oldest = correctionCache.keys().next().value
+  if (oldest !== undefined) correctionCache.delete(oldest)
+}
 
 class MiotService implements MiotDeviceController {
   readonly store = new MiotStore()
@@ -496,6 +515,11 @@ class MiotService implements MiotDeviceController {
       cachedTypes: this.store.getAiTypeCount(),
       dailyCount: daily.count,
       dailyLimit: settings.ai_daily_limit,
+      provider: settings.ai_provider,
+      providerLabel: settings.ai_provider === 'openai' ? '外部大模型' : '小爱音箱内置 AI',
+      model: settings.ai_provider === 'openai' ? settings.ai_api_model : '',
+      intentEnabled: settings.ai_intent_enabled,
+      correctEnabled: settings.ai_correct_enabled,
     }
   }
 
@@ -532,6 +556,40 @@ class MiotService implements MiotDeviceController {
     return () => {
       if (this.aiLocks.get(key) === gate) this.aiLocks.delete(key)
       release()
+    }
+  }
+
+  /**
+   * 按当前设置创建 AI 提问通道。
+   * 小爱内置 AI 需要设备在线并且会打断播放；外部模型走 OpenAI 兼容接口，两者共用上层的重试/额度/失败统计。
+   */
+  private createAiProvider(accountId: string, deviceId: string): AiChatProvider {
+    const settings = this.store.getSettings()
+    if (settings.ai_provider === 'openai') {
+      return createOpenAiProvider({
+        baseUrl: settings.ai_api_base_url,
+        apiKey: settings.ai_api_key,
+        model: settings.ai_api_model,
+        temperature: settings.ai_api_temperature,
+      })
+    }
+    return {
+      id: 'xiaoai',
+      label: '小爱音箱内置 AI',
+      needsDevice: true,
+      askOnce: (prompt, options) => this.askSpeaker(
+        accountId,
+        deviceId,
+        prompt,
+        options.marker || '',
+        options.timeoutMs,
+        options.pollMs || AI_INTENT_POLL_MS,
+        false,
+        options.lockWaitMs ?? 0,
+        options.timeoutMessage || '小爱没有返回内容',
+        options.validate,
+        options.abortOnNoise === true,
+      ),
     }
   }
 
@@ -621,6 +679,7 @@ class MiotService implements MiotDeviceController {
     abortOnNoise = false,
   ): Promise<string> {
     const attempts = 1 + normalizeAiRetryCount(retries)
+    const provider = this.createAiProvider(accountId, deviceId)
     let lastAnswer = ''
     let lastError: any = null
     for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -631,19 +690,15 @@ class MiotService implements MiotDeviceController {
       }
       let retryDelay = AI_RETRY_DELAY_MS
       try {
-        const answer = await this.askSpeaker(
-          accountId,
-          deviceId,
-          prompt,
+        const answer = await provider.askOnce(prompt, {
           marker,
           timeoutMs,
           pollMs,
-          false,
           lockWaitMs,
           timeoutMessage,
           validate,
           abortOnNoise,
-        )
+        })
         lastAnswer = answer
         lastError = null
         if (!validate || validate(answer)) return answer
@@ -654,8 +709,8 @@ class MiotService implements MiotDeviceController {
       } catch (err: any) {
         lastError = err
         const message = String(err?.message || err)
-        // 额度/占用/登录/设备配置类问题重试也不会成功，直接交给上层
-        if (/每日上限|正在处理其他请求|登录|token|认证|授权|passToken|ssecurity|未初始化|账号不存在|401|403|unauthorized|forbidden|设备不存在|miotDID|硬件型号|重新同步设备/i.test(message)) {
+        // 额度/占用/登录/设备配置/密钥与请求参数类问题重试也不会成功，直接交给上层
+        if (/每日上限|正在处理其他请求|登录|token|认证|授权|passToken|ssecurity|未初始化|账号不存在|401|403|unauthorized|forbidden|设备不存在|miotDID|硬件型号|重新同步设备|未填写外部模型 API Key|外部模型返回 4\d\d/i.test(message)) {
           throw err
         }
         miotLog.warn(`[MIoT] ${marker} 第 ${attempt}/${attempts} 次失败: ${message}`)
@@ -677,24 +732,28 @@ class MiotService implements MiotDeviceController {
     if (cached) return { type: cached, cached: true }
 
     const device = this.store.getDevice(accountId, deviceId)
-    if (!device) throw new Error('设备不存在，请重新同步设备')
-    if (!device.miot_did) throw new Error('设备缺少 miotDID，请重新同步设备后再试')
-    if (!device.hardware) throw new Error('设备缺少硬件型号，无法读取小爱回答')
-
     const settings = this.store.getSettings()
+    // 小爱内置 AI 依赖设备字段；外部模型只用设备做日志归属，不要求设备在线
+    if (settings.ai_provider !== 'openai') {
+      if (!device) throw new Error('设备不存在，请重新同步设备')
+      if (!device.miot_did) throw new Error('设备缺少 miotDID，请重新同步设备后再试')
+      if (!device.hardware) throw new Error('设备缺少硬件型号，无法读取小爱回答')
+    }
+
     const limit = settings.ai_daily_limit
     const quota = this.store.bumpAiDaily(limit)
     if (!quota.allowed) throw new Error(`AI 分析达到每日上限（${limit} 次）`)
 
     const prompt = buildClassifyPrompt(song, settings.ai_classify_prompt)
-    miotLog.info(`[MIoT] AI 分类请求 device=${device.name} song="${song.name}"`)
+    miotLog.info(`[MIoT] AI 分类请求 provider=${settings.ai_provider} device=${device?.name || deviceId} song="${song.name}"`)
     this.recordAiLog(accountId, deviceId, {
       question: prompt,
       command: 'ai_classify_request',
       note: `AI 分类请求：${song.name}${song.singer ? ` - ${song.singer}` : ''}`,
     })
 
-    beforeAsk?.()
+    // 只有小爱内置 AI 会打断播放，外部模型不需要暂停/取流基线
+    if (settings.ai_provider !== 'openai') beforeAsk?.()
     const answer = await this.askSpeakerWithRetry(
       accountId,
       deviceId,
@@ -741,6 +800,7 @@ class MiotService implements MiotDeviceController {
   ): Promise<MiotVoiceIntentResult> {
     const settings = this.store.getSettings()
     if (!settings.ai_recommend_enabled) return { intent: null }
+    if (!settings.ai_intent_enabled) return { intent: null }
     const commands = this.store.getVoiceCommands()
     if (!shouldAnalyzeIntent(query, commands)) return { intent: null }
     const device = this.store.getDevice(accountId, deviceId)
@@ -833,10 +893,18 @@ class MiotService implements MiotDeviceController {
   ): Promise<string | null> {
     const settings = this.store.getSettings()
     if (!settings.ai_recommend_enabled) return null
+    if (!settings.ai_correct_enabled) return null
     const text = String(query || '').replace(/\s+/g, ' ').trim()
     if (!text || text.length > 40) return null
     const device = this.store.getDevice(accountId, deviceId)
     if (!device) return null
+
+    const cacheKey = text.toLowerCase()
+    const cached = correctionCache.get(cacheKey)
+    if (cached && Date.now() - cached.at < CORRECTION_CACHE_TTL_MS) {
+      miotLog.info(`[MIoT] 歌名纠正命中缓存 "${text}" → "${cached.name}"`)
+      return cached.name
+    }
 
     const lockKey = getDeviceKey(accountId, deviceId)
     if (this.aiLocks.has(lockKey)) {
@@ -886,6 +954,7 @@ class MiotService implements MiotDeviceController {
         return null
       }
       miotLog.info(`[MIoT] AI 歌名纠正 "${text}" → "${corrected}"`)
+      rememberCorrection(cacheKey, corrected)
       this.recordAiLog(accountId, deviceId, {
         question: `AI 歌名纠正返回：${text}`,
         answer,
@@ -981,7 +1050,8 @@ class MiotService implements MiotDeviceController {
       note,
       executed: false,
     })
-    if (player) {
+    // 外部模型的错误与音箱无关，不用 TTS 播报，避免 API 异常时音箱反复说话
+    if (player && this.store.getSettings().ai_provider !== 'openai') {
       const short = message.length > 48 ? `${message.slice(0, 48)}…` : message
       await player.announce(`AI分析出错：${short}。已关闭AI分析，请在小爱页面清除错误记录后重新开启。`)
     }
@@ -1002,21 +1072,45 @@ class MiotService implements MiotDeviceController {
     const settings = this.store.getSettings()
     const player = this.getPlayer(accountId, deviceId)
     let type: string = guessSongType(seed)
+    let forceChart = false
 
     if (settings.ai_recommend_enabled) {
       let streamBaseline: StreamFetchStats | null = null
+      let spokeFallback = false
       try {
         const result = await this.classifySongType(accountId, deviceId, seed, () => {
           streamBaseline = player?.captureStreamFetchStats() ?? null
         })
-        if (result.type) type = result.type
+        if (result.type === AI_OTHER_TYPE) {
+          // 类型未识别：固定用流行兜底推荐，并在该种子首次判定时提示一次
+          type = AI_FALLBACK_TYPE
+          forceChart = true
+          const seedKey = songTypeCacheKey(seed)
+          const announce = !result.cached && !fallbackNotified.has(seedKey) && !!player
+          if (announce) {
+            fallbackNotified.add(seedKey)
+            if (fallbackNotified.size > FALLBACK_NOTIFIED_LIMIT) fallbackNotified.clear()
+          }
+          miotLog.info(`[MIoT] AI 分类未识别 "${seed.name}"，兜底推荐${AI_FALLBACK_TYPE}${announce ? '（已提示用户）' : ''}`)
+          if (announce) {
+            spokeFallback = true
+            await player.announce(`歌曲类型未识别，现在帮你推荐${AI_FALLBACK_TYPE}歌曲`)
+            // 播报会打断种子播放，主动恢复；设备已停止时重发当前歌
+            await player.ensureDevicePlaying(true).catch(() => {})
+          }
+        } else if (result.type) {
+          type = result.type
+        }
         if (result.cached) miotLog.info(`[MIoT] AI 分类命中缓存: "${seed.name}" → ${result.type}`)
       } catch (err: any) {
         await this.handleAiFailure(accountId, deviceId, err, player)
       } finally {
         // 分类提问会打断音箱当前播放，回答问题后恢复；被官方会话顶掉时按基线重发落雪音源；
-        // 歌曲已自然结束时不要重播
-        if (player) await player.ensureDevicePlaying(false, streamBaseline ?? undefined)
+        // 歌曲已自然结束时不要重播。外部模型不打断播放，无需恢复；
+        // 兜底播报后已经主动恢复过，不重复处理。
+        if (player && !spokeFallback && settings.ai_provider !== 'openai') {
+          await player.ensureDevicePlaying(false, streamBaseline ?? undefined)
+        }
       }
     }
 
@@ -1026,6 +1120,7 @@ class MiotService implements MiotDeviceController {
         type,
         exclude,
         limit,
+        forceChart,
       })
       miotLog.info(`[MIoT] 同类推荐 seed="${seed.name}" type=${result.type || '未知'} 数量=${result.songs.length}`)
       const fallback = !this.store.getSettings().ai_recommend_enabled
@@ -1034,7 +1129,7 @@ class MiotService implements MiotDeviceController {
         answer: result.songs.slice(0, 3).map(song => `${song.name}${song.singer ? ` - ${song.singer}` : ''}`).join('；'),
         answer_label: '推荐歌曲',
         command: 'ai_recommend',
-        note: `类型 ${result.type || '未知'} · ${result.songs.length} 首${fallback ? '（兜底推荐）' : ''}`,
+        note: `类型 ${result.type || '未知'} · ${result.songs.length} 首${forceChart ? `（类型未识别，兜底${AI_FALLBACK_TYPE}）` : ''}${fallback ? '（兜底推荐）' : ''}`,
         executed: result.songs.length > 0,
       })
       return { songs: result.songs, type: result.type || type }
@@ -1346,6 +1441,107 @@ class MiotService implements MiotDeviceController {
         ? (text: string) => this.correctSongName(accountId, deviceId, text)
         : undefined,
     })
+  }
+
+  /**
+   * AI 面板「测试连接」：只测外部 provider 的连通性，不消耗每日额度。
+   * 传入字段优先于已保存配置，方便保存前先验证；apiKey 传脱敏占位时沿用已保存的 key。
+   */
+  async testAiProvider(patch?: {
+    baseUrl?: string
+    apiKey?: string
+    model?: string
+    timeoutSec?: number
+  }): Promise<{ ok: boolean; provider: AiProviderId; model: string; latencyMs: number; reply?: string; error?: string }> {
+    const settings = this.store.getSettings()
+    const baseUrl = String(patch?.baseUrl || settings.ai_api_base_url || '').trim()
+    const apiKeyInput = String(patch?.apiKey || '').trim()
+    const apiKey = apiKeyInput && !apiKeyInput.includes('••') ? apiKeyInput : settings.ai_api_key
+    const model = String(patch?.model || settings.ai_api_model || '').trim()
+    const timeoutSec = Number(patch?.timeoutSec || settings.ai_api_timeout_sec) || 15
+    const startedAt = Date.now()
+    try {
+      const provider = createOpenAiProvider({ baseUrl, apiKey, model, temperature: settings.ai_api_temperature })
+      const reply = await provider.askOnce('只回复两个字：正常', { timeoutMs: timeoutSec * 1000 })
+      return { ok: true, provider: 'openai', model, latencyMs: Date.now() - startedAt, reply: reply.slice(0, 120) }
+    } catch (err: any) {
+      return { ok: false, provider: 'openai', model, latencyMs: Date.now() - startedAt, error: String(err?.message || err) }
+    }
+  }
+
+  /**
+   * AI 面板「意图测试」：用当前 provider 解析一句话，返回原始回答和解析结果。
+   * 不扣每日额度；小爱 provider 需要传设备。
+   */
+  async testAiIntent(
+    query: string,
+    accountId?: string,
+    deviceId?: string,
+  ): Promise<{
+    ok: boolean
+    provider: AiProviderId
+    model: string
+    latencyMs: number
+    answer?: string
+    intent?: { type: string; argument?: string; param?: string } | null
+    note?: string
+  }> {
+    const settings = this.store.getSettings()
+    const providerId: AiProviderId = settings.ai_provider === 'openai' ? 'openai' : 'xiaoai'
+    const model = providerId === 'openai' ? settings.ai_api_model : ''
+    const text = String(query || '').trim()
+    if (!text) return { ok: false, provider: providerId, model, latencyMs: 0, note: '缺少测试文本' }
+    if (!settings.ai_recommend_enabled) {
+      return { ok: false, provider: providerId, model, latencyMs: 0, note: 'AI 分析未开启，请先打开总开关' }
+    }
+
+    const commands = this.store.getVoiceCommands()
+    const prompt = buildIntentPrompt(text, settings.ai_intent_prompt, commands)
+    const timeoutMs = normalizeAiIntentTimeoutSec(settings.ai_intent_timeout_sec) * 1000
+    const startedAt = Date.now()
+    try {
+      let answer = ''
+      if (providerId === 'openai') {
+        const provider = createOpenAiProvider({
+          baseUrl: settings.ai_api_base_url,
+          apiKey: settings.ai_api_key,
+          model: settings.ai_api_model,
+          temperature: settings.ai_api_temperature,
+        })
+        answer = await provider.askOnce(prompt, { marker: AI_INTENT_MARKER, timeoutMs })
+      } else {
+        if (!accountId || !deviceId) {
+          return { ok: false, provider: providerId, model, latencyMs: 0, note: '小爱内置 AI 需要先在页面上选择设备' }
+        }
+        answer = await this.askSpeaker(
+          accountId,
+          deviceId,
+          prompt,
+          AI_INTENT_MARKER,
+          timeoutMs,
+          AI_INTENT_POLL_MS,
+          false,
+          0,
+          'AI 指令解析超时，小爱没有返回内容',
+          value => {
+            const parsed = parseIntentAnswer(value, commands)
+            return parsed.noIntent || !!parsed.intent
+          },
+        )
+      }
+      const parsed = parseIntentAnswer(answer, commands)
+      return {
+        ok: true,
+        provider: providerId,
+        model,
+        latencyMs: Date.now() - startedAt,
+        answer: answer.slice(0, 200),
+        intent: parsed.intent,
+        note: parsed.intent ? undefined : (parsed.noIntent ? '未识别到可执行口令' : '回答无法识别'),
+      }
+    } catch (err: any) {
+      return { ok: false, provider: providerId, model, latencyMs: Date.now() - startedAt, note: String(err?.message || err) }
+    }
   }
 
   async shutdownPlayer(accountId: string, deviceId: string): Promise<void> {
