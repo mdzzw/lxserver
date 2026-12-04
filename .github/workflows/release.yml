@@ -24,8 +24,15 @@ jobs:
           echo "Detected version: $VERSION"
 
       - name: Get Release Notes
+        env:
+          VERSION: ${{ steps.get_version.outputs.VERSION }}
         run: |
           awk '/^## v/ {if (p) exit; p=1} p' changelog.md > RELEASE_NOTES.md || cp changelog.md RELEASE_NOTES.md
+          echo "" >> RELEASE_NOTES.md
+          echo "### 🐳 容器镜像" >> RELEASE_NOTES.md
+          echo "" >> RELEASE_NOTES.md
+          echo "- GHCR：\`docker pull ghcr.io/${GITHUB_REPOSITORY_OWNER}/lxserver:${VERSION}\`" >> RELEASE_NOTES.md
+          echo "- 架构：linux/amd64、linux/arm64（同时更新 \`latest\`）" >> RELEASE_NOTES.md
           echo "" >> RELEASE_NOTES.md
           echo "---" >> RELEASE_NOTES.md
           echo "* 本次版本由 @mdzzw 维护构建 🚀" >> RELEASE_NOTES.md
@@ -159,9 +166,60 @@ jobs:
           name: lxserver-server-zip
           path: release/*.zip
 
+  # ── 3.5 飞牛 fnOS 安装包：x86 与 arm64 各打一份 fpk ─────────────────────────
+  build_fnos:
+    needs: init
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      # fnpack 只负责打包，目标平台由 manifest 的 platform 字段决定，
+      # 因此在 x64 runner 上用同一个 linux-amd64 二进制可以同时产出 x86 与 arm64。
+      - name: Install fnpack
+        env:
+          FNPACK_VERSION: 1.2.3
+        run: |
+          curl -fsSL "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-amd64" -o /usr/local/bin/fnpack
+          chmod +x /usr/local/bin/fnpack
+          fnpack --help | head -3
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build fnOS package (${{ matrix.arch }})
+        env:
+          FNPACK: /usr/local/bin/fnpack
+        run: node packaging/fnos/build-fpk.mjs --arch ${{ matrix.arch }}
+
+      - name: Upload fpk
+        uses: actions/upload-artifact@v4
+        with:
+          name: lxserver-fnos-${{ matrix.arch }}
+          path: packaging/fnos/dist/*.fpk
+
+  # ── 3.6 容器镜像：复用 docker.yml，多架构推送到 GHCR（配置 secret 后含 Docker Hub）
+  build_docker:
+    needs: init
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    secrets: inherit
+
   # ── 4. 发布阶段：汇总所有产物并创建 Release ──────────────────────────────────
   publish:
-    needs: [init, build_desktop, build_server]
+    needs: [init, build_desktop, build_server, build_fnos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -189,6 +247,7 @@ jobs:
           files: |
             release_assets/*.AppImage
             release_assets/*.deb
+            release_assets/*.fpk
             release_assets/*.zip
           draft: false
           prerelease: false

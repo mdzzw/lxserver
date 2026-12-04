@@ -367,9 +367,17 @@ async function main() {
     copyDir(path.join(here, name), path.join(pkgDir, name))
   }
   const stagedManifest = path.join(pkgDir, 'manifest')
+  const sourceManifest = fs.readFileSync(stagedManifest, 'utf8')
+  const sourceVersion = (/^version=(.*)$/m.exec(sourceManifest) || [])[1]?.trim()
+  if (sourceVersion !== version) {
+    console.warn(`[fnos] WARN: manifest.version ${sourceVersion || '(missing)'} != package.json ${version}，已按 package.json 写入`)
+  }
+  // 版本与平台都以 package.json / 目标架构为准，仓库里的 manifest 只作为其余字段的事实来源
   fs.writeFileSync(
     stagedManifest,
-    fs.readFileSync(stagedManifest, 'utf8').replace(/^platform=.*$/m, `platform=${profile.manifestPlatform}`),
+    sourceManifest
+      .replace(/^platform=.*$/m, `platform=${profile.manifestPlatform}`)
+      .replace(/^version=.*$/m, `version=${version}`),
   )
   copyDir(path.join(here, 'app'), path.join(pkgDir, 'app'))
 
