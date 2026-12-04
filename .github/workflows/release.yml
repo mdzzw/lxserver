@@ -230,9 +230,11 @@ jobs:
           path: release_assets
           merge-multiple: true
 
+      # 本任务没有 checkout，gh 无法从工作目录推断仓库，必须显式 -R，
+      # 否则删除会静默失败，softprops 会复用旧 Release 导致正文停留在上一版。
       - name: Delete existing release (Cleanup)
         run: |
-          gh release delete ${{ needs.init.outputs.VERSION }} --yes --cleanup-tag || echo "Release not found"
+          gh release delete "${{ needs.init.outputs.VERSION }}" --yes --cleanup-tag -R "${{ github.repository }}" || echo "Release not found"
           sleep 5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
