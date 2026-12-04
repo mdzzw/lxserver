@@ -98,6 +98,19 @@ export const parseSongType = (answer: string): MiotSongType | '' => {
   return ''
 }
 
+/**
+ * 整句恰好是一个类型名（含别名）时返回规范类型，供“播放儿歌”这类本地口令使用。
+ * 与 parseSongType 的区别是只认整句，不做子串匹配，避免把“儿歌大全”判成儿歌。
+ */
+export const matchSongTypePhrase = (text: string): MiotSongType | '' => {
+  const value = normalizeText(text)
+  if (!value) return ''
+  for (const [type, aliases] of TYPE_ALIASES) {
+    if (aliases.some(alias => normalizeText(alias) === value)) return type
+  }
+  return ''
+}
+
 /** 无 AI 时的轻量启发式：只用于兜底推荐，不写进类型缓存 */
 export const guessSongType = (song: MiotSong): MiotSongType | '' => {
   const text = `${song?.name || ''} ${song?.singer || ''} ${song?.albumName || ''}`.toLowerCase()

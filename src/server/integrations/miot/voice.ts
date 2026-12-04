@@ -1,6 +1,6 @@
 import { createPlaylist, findPlaylist } from './library'
 import { correctedSearchTerms } from './aiCorrect'
-import { fetchChartSongs, parseSongType, songKey } from './aiRecommend'
+import { fetchChartSongs, matchSongTypePhrase, parseSongType, songKey } from './aiRecommend'
 import { getSongAlbumName, setAlbumDisliked, setArtistsDisliked, setSongDisliked } from './dislike'
 import type { MiotVoiceIntentResult } from './aiIntent'
 import { miotLog } from './log'
@@ -292,6 +292,32 @@ const matchBuiltinChart = (query: string): MiotVoiceMatch | null => {
   const argument = text.replace(BUILTIN_CHART_VERB_RE, '').trim()
   if (!argument) return null
   return { command: { type: 'play_chart', keywords: [], enabled: true }, keyword: '内置榜单', argument }
+}
+
+/**
+ * 本地识别“播放儿歌”“放点摇滚”这类“播放动词 + 类型”的说法。
+ * 小爱内置 AI 会把这类话当成点歌执行，交给它解析只会拿到播放回执，
+ * 所以在本地直接转成随机听歌（按类型走榜单），不消耗 AI 额度。
+ * 只认“动词 + 整句类型名”，带额外内容的句子仍交给 AI。
+ */
+const BUILTIN_TYPE_VERB_RE = /^(?:请|帮我|给我)?(?:播放|我想听|我要听|想听|放|来|听)(?:一下|一点|一些|一首|一曲|几个|几首|首|点|些|一)?/
+const BUILTIN_TYPE_TAIL_RE = /[吧呀啊哦呗嘛啦]+$/
+
+export const matchBuiltinType = (query: string): MiotVoiceMatch | null => {
+  const text = query.trim().replace(/[。.!！?？]+$/g, '')
+  if (!text || text.length > 12) return null
+  const verb = BUILTIN_TYPE_VERB_RE.exec(text)
+  if (!verb) return null
+  const rest = text.slice(verb[0].length).replace(BUILTIN_TYPE_TAIL_RE, '').trim()
+  if (!rest) return null
+  const type = matchSongTypePhrase(rest)
+  // “其他”没有推荐价值，交回给 AI 或按未匹配处理
+  if (!type || type === '其他') return null
+  return {
+    command: { type: 'play_random', keywords: [], enabled: true },
+    keyword: '内置类型',
+    argument: type,
+  }
 }
 
 const MODE_LABELS: Record<string, string> = {
@@ -759,7 +785,9 @@ export const handleVoiceQuery = async (
 ): Promise<MiotVoiceTestResult> => {
   const text = query.trim()
   if (!text) return { matched: false }
-  let matched = matchVoiceCommand(text, commands) || matchBuiltinStop(text) || matchBuiltinChart(text)
+  // 类型短语必须排在口令表前面：否则“我想听儿歌”“放首儿歌”会被
+  // play_song 的关键词或模糊匹配抢走，当成歌名去搜
+  let matched = matchBuiltinType(text) || matchVoiceCommand(text, commands) || matchBuiltinStop(text) || matchBuiltinChart(text)
   let aiFailureNote = ''
 
   if (context.resolveIntent && needsIntent(matched)) {

@@ -197,3 +197,34 @@ test('没有不喜欢规则时返回 null，按不过滤处理', async () => {
   const { loadMiotDislikeFilter } = await import('../src/server/integrations/miot/dislikeFilter')
   assert.equal(await loadMiotDislikeFilter('empty_user'), null)
 })
+
+test('播放动词 + 类型在本地命中随机听歌', async () => {
+  const { matchBuiltinType } = await import('../src/server/integrations/miot/voice')
+  const cases: Array<[string, string]> = [
+    ['播放儿歌', '儿歌'],
+    ['放点儿歌', '儿歌'],
+    ['我想听儿歌', '儿歌'],
+    ['放首儿歌', '儿歌'],
+    ['播放一首儿歌', '儿歌'],
+    ['播放儿歌吧', '儿歌'],
+    ['来点摇滚', '摇滚'],
+    ['听童谣', '儿歌'],
+    ['来一首古风', '古风'],
+    ['播放纯音乐', '纯音乐'],
+    ['播放轻音乐', '纯音乐'],
+  ]
+  for (const [query, type] of cases) {
+    const matched = matchBuiltinType(query)
+    assert.equal(matched?.command.type, 'play_random', query)
+    assert.equal(matched?.argument, type, query)
+  }
+})
+
+test('类型短语不抢榜单与其他口令，带额外内容仍交给 AI', async () => {
+  const { matchBuiltinType } = await import('../src/server/integrations/miot/voice')
+  const skipped = [
+    '播放儿歌榜', '播放歌曲', '播放周杰伦', '播放热门', '来点榜单', '播放列表',
+    '播放第3首', '播放其他', '播放儿歌哄孩子睡觉', '听歌', '播放', '放一放',
+  ]
+  for (const query of skipped) assert.equal(matchBuiltinType(query), null, query)
+})
